@@ -58,7 +58,7 @@ button{font:inherit;color:inherit;cursor:pointer}
     <p class="lead">Ton téléphone peut-il savoir ce que tu fixes ? On le mesure en une minute.</p>
     <ul class="consignes">
       <li><b>1</b><span>Mets-toi face à une lumière, pas dos à une fenêtre.</span></li>
-      <li><b>2</b><span>Tiens le téléphone bien stable à 30 ou 35 cm, comme pour lire : plus près, c'est plus précis.</span></li>
+      <li><b>2</b><span>Tiens le téléphone bien stable, à 30 ou 40 cm, comme pour lire.</span></li>
       <li><b>3</b><span>Garde la tête immobile : seuls tes yeux bougent.</span></li>
     </ul>
     <button id="btnStart" class="primary">Ouvrir la caméra</button>
@@ -76,6 +76,8 @@ button{font:inherit;color:inherit;cursor:pointer}
 .cap{font-size:.8rem;color:var(--gris);margin:-.35rem 0 0;text-align:center}
 #pvStatus{margin:.2rem 0 .1rem;font-weight:600;text-align:center;min-height:3em;display:flex;align-items:center;justify-content:center;text-wrap:balance}
 #pvStatus.ok{color:var(--ok)}
+.opt{display:flex;gap:.6rem;align-items:center;justify-content:center;font-size:.9rem;color:var(--gris);padding:.1rem 0}
+.opt input{width:1.15rem;height:1.15rem;accent-color:var(--encre);margin:0}
 </style>
 <section id="preview" class="screen" hidden>
   <div class="col">
@@ -85,6 +87,7 @@ button{font:inherit;color:inherit;cursor:pointer}
     <p id="pvStatus" role="status">Je cherche ton visage…</p>
     <button id="btnCalib" class="primary" disabled>Calibrer · 25 secondes</button>
     <button id="btnSeance" class="quiet" disabled>Séance de mesure · 1 minute</button>
+    <label class="opt"><input type="checkbox" id="optYeux"><span>Enregistrer aussi de petites images de mes yeux</span></label>
     <button id="btnCam" class="quiet" hidden>Changer de caméra</button>
     <p class="fine" style="margin-top:.2rem">Calibrer : 13 points à fixer un à un. La séance ajoute deux exercices enregistrés, pour améliorer le modèle.</p>
   </div>
@@ -198,7 +201,7 @@ button{font:inherit;color:inherit;cursor:pointer}
     <textarea id="mesText" readonly hidden aria-label="Résumé des mesures"></textarea>
     <button id="btnMesSeance" class="quiet">Faire une séance de mesure · 1 minute</button>
     <button id="btnMesBack" class="quiet">Voir le résultat</button>
-    <p class="fine">Le fichier ne contient que des nombres : la position des repères de tes yeux et de ton visage, image par image. Aucune image, et rien n'est envoyé par la page.</p>
+    <p class="fine" id="mesFine"></p>
   </div>
 </section>
 

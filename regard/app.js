@@ -17,8 +17,9 @@ const MODEL = 'https://storage.googleapis.com/mediapipe-models/face_landmarker/f
 // Taille approximative d'un pixel CSS : environ 0,016 cm sur un téléphone, un peu plus sur un grand écran
 // (tablette, téléphone déplié). Le halo dessiné à l'écran, lui, a la vraie taille ; les centimètres sont indicatifs.
 const CM_PER_PX = Math.min(screen.width, screen.height) >= 600 ? 0.0185 : 0.0159;
-// Distance conseillée (cm, estimée d'après la taille de l'iris) : l'erreur à l'écran grandit avec la distance.
-const DIST = { near: 24, far: 42 };
+// Distance (cm, estimée d'après la taille de l'iris). Mesuré sur de vraies séances : entre 30 et 50 cm,
+// l'erreur à l'écran reste la même. On signale seulement le trop près.
+const DIST = { near: 24 };
 
 // Durées de la calibration, par cible (ms).
 const T = { move: 400, settle: 600, collect: 900, collectMax: 2600, firstExtra: 900, minSamples: 10 };
@@ -34,6 +35,7 @@ const el = {
   calibCard: $('calibCard'), cardStep: $('cardStep'), cardText: $('cardText'),
   mesInfo: $('mesInfo'), mesMsg: $('mesMsg'), mesText: $('mesText'), btnZip: $('btnZip'), btnCopy: $('btnCopy'),
   btnMesSeance: $('btnMesSeance'), btnMesBack: $('btnMesBack'), btnMesures: $('btnMesures'),
+  optYeux: $('optYeux'), mesFine: $('mesFine'),
   stage: $('stage'), chipPoint: $('chipPoint'), chipZones: $('chipZones'), carte: $('carte'),
   errMain: $('errMain'), errSub: $('errSub'), gridLabel: $('gridLabel'), zonesSub: $('zonesSub'), stats: $('stats'),
   banner: $('banner'), bannerMsg: $('bannerMsg'), bannerBtn: $('bannerBtn'), bar: $('bar'), btnRecal: $('btnRecal'),
@@ -58,7 +60,13 @@ const SEQ = { kind: 'calib', stage: 'idle', run: 0 };
 const P = { t0: 0, lead: 1000, dur: 20000, cx: 0, cy: 0, ax: 0, ay: 0 }; // poursuite : le point parcourt l'écran
 const WG = { t0: 0, dur: 8000 };                                         // tête : le point reste au centre
 // Enregistrement brut de la dernière séance, pour l'analyse hors ligne
-const REC = { kind: '', t0: 0, startedAt: '', frames: [], bsIdx: null };
+const REC = { kind: '', t0: 0, startedAt: '', frames: [], bsIdx: null, withEyes: false, eyes: [], skip: [0, 0, 0] };
+// Images des yeux (option, sur demande explicite) : fenêtre de pixels bruts de la caméra autour de chaque œil, en gris.
+const CROP = { w: 120, h: 60 };
+const cropCanvas = document.createElement('canvas');
+cropCanvas.width = CROP.w; cropCanvas.height = CROP.h;
+const cropCtx = cropCanvas.getContext('2d', { willReadFrequently: true });
+cropCtx.imageSmoothingEnabled = false;
 // Regard en direct
 const G = {
   cal: null, vw: 0, vh: 0, filter: null, gaze: null, raw: null, mode: 'point',
@@ -296,8 +304,8 @@ function drawPreview(m, W, H, now) {
     let txt, ok = false;
     if (!seen) {
       txt = cams.length > 1 ? 'Je cherche ton visage… S\'il n\'apparaît pas, change de caméra.' : 'Je cherche ton visage…';
-    } else if (m.eyeW < 30 || S.dist > DIST.far) {
-      txt = `Tu es à environ ${Math.round(S.dist)} cm. Rapproche-toi vers 30 à 35 cm : plus près, c'est plus précis.`;
+    } else if (m.eyeW < 30) {
+      txt = `Rapproche-toi un peu : à environ ${Math.round(S.dist)} cm, tes yeux sont petits dans l'image.`;
     } else if (S.dist < DIST.near) {
       txt = `Un peu trop près, à environ ${Math.round(S.dist)} cm : recule légèrement.`;
     } else {
@@ -496,11 +504,25 @@ const REC_BS = [
   'eyeLookOutLeft', 'eyeLookOutRight', 'eyeLookUpLeft', 'eyeLookUpRight', 'eyeSquintLeft', 'eyeSquintRight',
   'eyeWideLeft', 'eyeWideRight',
 ];
-const REC_COLUMNS = ['t_ms', 'exercice', 'cible', 'x', 'y', 'retenu', 'yeux_ouverts', 'mesures_x1000', 'reperes_x10000', 'matrice', 'expressions_x1000'];
+const REC_COLUMNS = ['t_ms', 'exercice', 'cible', 'x', 'y', 'retenu', 'yeux_ouverts', 'mesures_x1000', 'reperes_x10000', 'matrice', 'expressions_x1000', 'image_yeux'];
+const EYES_FILE = `yeux-${CROP.w}x${CROP.h}-gris.bin`;
 
 function recStart(kind) {
   REC.kind = kind; REC.t0 = performance.now(); REC.startedAt = new Date().toISOString();
   REC.frames = []; REC.bsIdx = null;
+  REC.withEyes = kind === 'seance' && el.optYeux.checked && !SIM;
+  REC.eyes = []; REC.skip = [0, 0, 0];
+}
+
+/** Copie, sans rééchantillonnage, les pixels de la caméra autour d'un œil. Rend les gris et le coin de la fenêtre. */
+function grabEye(e) {
+  const sx = Math.round((e.a[0] + e.b[0]) / 2 - CROP.w / 2), sy = Math.round((e.a[1] + e.b[1]) / 2 - CROP.h / 2);
+  cropCtx.clearRect(0, 0, CROP.w, CROP.h);
+  cropCtx.drawImage(video, sx, sy, CROP.w, CROP.h, 0, 0, CROP.w, CROP.h);
+  const rgba = cropCtx.getImageData(0, 0, CROP.w, CROP.h).data;
+  const g = new Uint8Array(CROP.w * CROP.h);
+  for (let i = 0, j = 0; i < g.length; i++, j += 4) g[i] = (rgba[j] * 77 + rgba[j + 1] * 150 + rgba[j + 2] * 29) >> 8;
+  return { g, sx, sy };
 }
 
 /** Une ligne par image de la caméra pendant un exercice : 0 = points, 1 = poursuite, 2 = tête. */
@@ -525,10 +547,22 @@ function recordFrame(m, now, kept, before) {
     if (!REC.bsIdx) REC.bsIdx = REC_BS.map((name) => raw.bs.findIndex((c) => c.categoryName === name));
     B = REC.bsIdx.map((i) => (i >= 0 ? Math.round(raw.bs[i].score * 1000) : -1));
   }
+  // Images des yeux : toutes les images retenues des points, une sur deux en poursuite, une sur trois pour la tête.
+  let Y = null;
+  if (REC.withEyes && m) {
+    const every = [1, 2, 3][ex];
+    if ((ex !== 0 || kept) && REC.skip[ex]++ % every === 0) {
+      try {
+        const r = grabEye(m.eyes[0]), l = grabEye(m.eyes[1]);
+        REC.eyes.push(r.g, l.g);
+        Y = [REC.eyes.length / 2 - 1, r.sx, r.sy, l.sx, l.sy];
+      } catch (e) { console.warn('image des yeux', e); REC.withEyes = false; }
+    }
+  }
   REC.frames.push([
     Math.round(now - REC.t0), ex, g, Math.round(pos[0] * 10) / 10, Math.round(pos[1] * 10) / 10,
     kept ? 1 : 0, m && S.eyesOpen ? 1 : 0,
-    m ? Array.from(m.f, (v) => Math.round(v * 1000)) : null, L, M, B,
+    m ? Array.from(m.f, (v) => Math.round(v * 1000)) : null, L, M, B, Y,
   ]);
 }
 
@@ -543,7 +577,7 @@ function buildExport() {
   const set = track ? track.getSettings() : {};
   const c = G.cal;
   return {
-    format: 'regard-mesures', version: 2, date: REC.startedAt, kind: REC.kind,
+    format: 'regard-mesures', version: 3, date: REC.startedAt, kind: REC.kind,
     meta: {
       userAgent: navigator.userAgent, vw: C.vw, vh: C.vh, dpr: window.devicePixelRatio,
       screen: [screen.width, screen.height], orientation: (screen.orientation && screen.orientation.type) || '',
@@ -551,6 +585,10 @@ function buildExport() {
       camera: { label: track ? track.label : '', width: set.width, height: set.height, frameRate: set.frameRate, facingMode: set.facingMode },
       cameras: cams.map((d) => d.label), cameraIndex: camIndex, cmPerPxAssumed: CM_PER_PX, distanceCm: Math.round(G.dist * 10) / 10,
     },
+    eyeImages: REC.eyes.length ? {
+      file: EYES_FILE, width: CROP.w, height: CROP.h, count: REC.eyes.length / 2,
+      layout: 'par image : œil droit puis œil gauche, un octet de gris par pixel, ligne par ligne ; colonne image_yeux = [numéro, x et y du coin de la fenêtre droite, puis gauche, en pixels caméra]',
+    } : null,
     timings: T, targets: C.pts,
     pursuit: { t0_ms: Math.round(P.t0 - REC.t0), ...{ lead: P.lead, dur: P.dur, cx: P.cx, cy: P.cy, ax: P.ax, ay: P.ay }, formula: 'x = cx + ax*sin(3wt), y = cy + ay*sin(2wt), w = 2*pi/dur' },
     wiggle: { t0_ms: Math.round(WG.t0 - REC.t0), dur: WG.dur },
@@ -593,37 +631,46 @@ function crc32(bytes) {
   for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
   return (c ^ 0xFFFFFFFF) >>> 0;
 }
-async function makeZip(name, text) {
-  const data = new TextEncoder().encode(text);
-  const crc = crc32(data);
-  let body = data, method = 0;
-  if (typeof CompressionStream === 'function') {
-    try {
-      const stream2 = new Blob([data]).stream().pipeThrough(new CompressionStream('deflate-raw'));
-      body = new Uint8Array(await new Response(stream2).arrayBuffer()); method = 8;
-    } catch { body = data; method = 0; }
-  }
-  const nameBytes = new TextEncoder().encode(name);
+async function deflateRaw(data) {
+  if (typeof CompressionStream !== 'function') return null;
+  try {
+    const out = new Blob([data]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+    return new Uint8Array(await new Response(out).arrayBuffer());
+  } catch { return null; }
+}
+/** @param entries [{ name, data: Uint8Array }] */
+async function makeZip(entries) {
   const d = new Date();
   const dosTime = (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1);
   const dosDate = ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
-  const head = (sig, size, extra) => {
-    const v = new DataView(new ArrayBuffer(size));
-    v.setUint32(0, sig, true);
-    let o = 4;
-    if (extra) { v.setUint16(o, 20, true); o += 2; }   // version d'origine (répertoire central seulement)
-    v.setUint16(o, 20, true); v.setUint16(o + 2, 0x0800, true); v.setUint16(o + 4, method, true);
-    v.setUint16(o + 6, dosTime, true); v.setUint16(o + 8, dosDate, true);
-    v.setUint32(o + 10, crc, true); v.setUint32(o + 14, body.length, true); v.setUint32(o + 18, data.length, true);
-    v.setUint16(o + 22, nameBytes.length, true);
-    return v;
-  };
-  const local = head(0x04034b50, 30, false);
-  const central = head(0x02014b50, 46, true);
+  const parts = [], central = [];
+  let offset = 0;
+  for (const e of entries) {
+    const nameBytes = new TextEncoder().encode(e.name);
+    const crc = crc32(e.data);
+    const packed = await deflateRaw(e.data);
+    const body = packed || e.data, method = packed ? 8 : 0;
+    const head = (sig, size, isCentral) => {
+      const v = new DataView(new ArrayBuffer(size));
+      v.setUint32(0, sig, true);
+      let o = 4;
+      if (isCentral) { v.setUint16(o, 20, true); o += 2; }   // version d'origine (répertoire central seulement)
+      v.setUint16(o, 20, true); v.setUint16(o + 2, 0x0800, true); v.setUint16(o + 4, method, true);
+      v.setUint16(o + 6, dosTime, true); v.setUint16(o + 8, dosDate, true);
+      v.setUint32(o + 10, crc, true); v.setUint32(o + 14, body.length, true); v.setUint32(o + 18, e.data.length, true);
+      v.setUint16(o + 22, nameBytes.length, true);
+      if (isCentral) v.setUint32(42, offset, true);         // position de l'entrée dans le fichier
+      return v;
+    };
+    parts.push(head(0x04034b50, 30, false), nameBytes, body);
+    central.push(head(0x02014b50, 46, true), nameBytes);
+    offset += 30 + nameBytes.length + body.length;
+  }
+  const centralSize = central.reduce((a, p) => a + (p.byteLength || p.length), 0);
   const end = new DataView(new ArrayBuffer(22));
-  end.setUint32(0, 0x06054b50, true); end.setUint16(8, 1, true); end.setUint16(10, 1, true);
-  end.setUint32(12, 46 + nameBytes.length, true); end.setUint32(16, 30 + nameBytes.length + body.length, true);
-  return new Blob([local, nameBytes, body, central, nameBytes, end], { type: 'application/zip' });
+  end.setUint32(0, 0x06054b50, true); end.setUint16(8, entries.length, true); end.setUint16(10, entries.length, true);
+  end.setUint32(12, centralSize, true); end.setUint32(16, offset, true);
+  return new Blob([...parts, ...central, end], { type: 'application/zip' });
 }
 
 function openMesures(note) {
@@ -635,7 +682,11 @@ function openMesures(note) {
   const base = REC.frames.length
     ? `${REC.frames.length} images enregistrées : ${parts.join(', ')}.`
     : 'Rien d\'enregistré pour l\'instant : lance une calibration ou une séance.';
-  el.mesInfo.textContent = note ? `${note} ${base}` : base;
+  const nEyes = REC.eyes.length / 2;
+  el.mesInfo.textContent = (note ? `${note} ${base}` : base) + (nEyes ? ` ${nEyes} d'entre elles ont leurs deux images des yeux.` : '');
+  el.mesFine.textContent = nEyes
+    ? `Le fichier contient des nombres (la position des repères de tes yeux et de ton visage) et ${nEyes * 2} petites images en gris de tes yeux, de ${CROP.w} × ${CROP.h} pixels. Rien n'est envoyé par la page : c'est toi qui choisis à qui tu donnes le fichier.`
+    : 'Le fichier ne contient que des nombres : la position des repères de tes yeux et de ton visage, image par image. Aucune image, et rien n\'est envoyé par la page.';
   el.btnZip.disabled = !REC.frames.length; el.btnCopy.disabled = !REC.frames.length;
   el.btnMesBack.textContent = G.cal ? 'Voir le résultat' : 'Revenir à l\'aperçu';
   el.mesMsg.textContent = ''; el.mesMsg.classList.remove('err'); el.mesText.hidden = true;
@@ -703,7 +754,7 @@ function renderResult() {
   el.errMain.textContent = `Précision estimée ≈ ${fr(c.cvErr * CM_PER_PX)} cm`;
   let sub = `≈ ${fr(c.cvErrX * CM_PER_PX)} cm en largeur · ${fr(c.cvErrY * CM_PER_PX)} cm en hauteur`;
   if (G.dist) sub += ` · à environ ${Math.round(G.dist)} cm`;
-  sub += G.dist > DIST.far ? '. Plus près, ce sera plus précis.' : '. Le halo rouge montre cette marge.';
+  sub += '. Le halo rouge montre cette marge.';
   el.errSub.textContent = sub;
 }
 
@@ -894,12 +945,19 @@ el.btnZip.addEventListener('click', async () => {
     const d = new Date(REC.startedAt), p2 = (v) => String(v).padStart(2, '0');
     const stamp = `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}`; // heure locale
     const name = `regard-mesures-${stamp}`;
-    const blob = await makeZip(`${name}.json`, JSON.stringify(buildExport()));
+    const entries = [{ name: `${name}.json`, data: new TextEncoder().encode(JSON.stringify(buildExport())) }];
+    if (REC.eyes.length) {
+      const all = new Uint8Array(REC.eyes.length * CROP.w * CROP.h);
+      REC.eyes.forEach((g, i) => all.set(g, i * CROP.w * CROP.h));
+      entries.push({ name: EYES_FILE, data: all });
+    }
+    const blob = await makeZip(entries);
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob); a.download = `${name}.zip`;
     document.body.append(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 30000);
-    mesMsg(`Fichier ${name}.zip enregistré (${Math.round(blob.size / 1024)} Ko). Joins-le à ta conversation avec Claude.`);
+    const size = blob.size > 1.5e6 ? `${fr(blob.size / 1e6)} Mo` : `${Math.round(blob.size / 1024)} Ko`;
+    mesMsg(`Fichier ${name}.zip enregistré (${size}). Joins-le à ta conversation avec Claude.`);
   } catch (e) {
     console.error(e);
     mesMsg(`Le fichier n'a pas pu être créé (${String(e.message || e).slice(0, 80)}). Essaie le résumé.`, true);

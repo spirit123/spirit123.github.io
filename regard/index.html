@@ -74,6 +74,8 @@ button{font:inherit;color:inherit;cursor:pointer}
 #pv{width:min(100%,calc(38vh * .75));aspect-ratio:3/4;border-radius:14px;background:var(--papier-2);display:block;margin:0 auto}
 #eyes{width:100%;aspect-ratio:4/1;border-radius:10px;background:var(--papier-2);display:block}
 .cap{font-size:.8rem;color:var(--gris);margin:-.35rem 0 0;text-align:center}
+.lien{appearance:none;border:0;background:transparent;color:var(--encre);text-decoration:underline;text-underline-offset:3px;font-size:.9rem;padding:.35rem;margin:-.2rem auto 0}
+.lien[aria-pressed="true"]{color:var(--ok);text-decoration:none;font-weight:600}
 #pvStatus{margin:.2rem 0 .1rem;font-weight:600;text-align:center;min-height:3em;display:flex;align-items:center;justify-content:center;text-wrap:balance}
 #pvStatus.ok{color:var(--ok)}
 .opt{display:flex;gap:.6rem;align-items:center;justify-content:center;font-size:.9rem;color:var(--gris);padding:.1rem 0}
@@ -84,6 +86,7 @@ button{font:inherit;color:inherit;cursor:pointer}
     <canvas id="pv" width="360" height="480" aria-label="Aperçu de la caméra"></canvas>
     <canvas id="eyes" width="720" height="180" aria-label="Gros plan sur les yeux"></canvas>
     <p class="cap">Gros plan : les cercles doivent coller à tes iris.</p>
+    <button id="btnFlip" class="lien" aria-pressed="false">Mon visage apparaît à l'envers : retourner l'image</button>
     <p id="pvStatus" role="status">Je cherche ton visage…</p>
     <button id="btnCalib" class="primary" disabled>Calibrer · 25 secondes</button>
     <button id="btnSeance" class="quiet" disabled>Séance de mesure · 1 minute</button>

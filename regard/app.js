@@ -52,6 +52,7 @@ const S = {
   m: null, eyesOpen: true, delegate: '', frameW: 0, frameH: 0, statusAt: 0, detectErrors: 0,
   raw: null, // dernière sortie brute du suivi : repères, matrice de pose, expressions
   dist: 0,   // distance yeux-caméra lissée (cm)
+  flip: false, // image de la caméra retournée de 180° avant l'analyse (téléphone tenu tête en bas)
 };
 // Calibration en cours
 const C = { active: false, idx: -1, phase: '', t0: 0, tc: 0, n: 0, ring: false, lost: false, samples: [], pts: [], vw: 0, vh: 0 };
@@ -217,7 +218,9 @@ function tick(now) {
       vfc.seen = vfc.count;
       fresh = true; W = video.videoWidth; H = video.videoHeight;
       try {
-        const r = landmarker.detectForVideo(video, now);
+        // Téléphone tête en bas sans que l'écran ait pivoté : le suivi ne reconnaît pas un visage à l'envers,
+        // on lui demande donc de retourner l'image d'abord. Les repères reviennent dans l'image d'origine.
+        const r = S.flip ? landmarker.detectForVideo(video, now, { rotationDegrees: 180 }) : landmarker.detectForVideo(video, now);
         lm = (r.faceLandmarks && r.faceLandmarks[0]) || null;
         mat = (r.facialTransformationMatrixes && r.facialTransformationMatrixes[0] && r.facialTransformationMatrixes[0].data) || null;
         bs = (r.faceBlendshapes && r.faceBlendshapes[0] && r.faceBlendshapes[0].categories) || null;
@@ -593,7 +596,7 @@ function buildExport() {
       screen: [screen.width, screen.height], orientation: (screen.orientation && screen.orientation.type) || '',
       frame: [S.frameW, S.frameH], fps: Math.round(S.fps * 10) / 10, delegate: S.delegate,
       camera: { label: track ? track.label : '', width: set.width, height: set.height, frameRate: set.frameRate, facingMode: set.facingMode },
-      cameras: cams.map((d) => d.label), cameraIndex: camIndex, cmPerPxAssumed: CM_PER_PX, distanceCm: Math.round(G.dist * 10) / 10,
+      cameras: cams.map((d) => d.label), cameraIndex: camIndex, cmPerPxAssumed: CM_PER_PX, flipped: S.flip, distanceCm: Math.round(G.dist * 10) / 10,
     },
     eyeImages: REC.eyes.length ? {
       file: EYES_FILE, width: CROP.w, height: CROP.h, count: REC.eyes.length / 2,
@@ -932,6 +935,21 @@ el.btnCam.addEventListener('click', async () => {
   el.btnCam.disabled = false;
 });
 
+$('btnFlip').addEventListener('click', async () => {
+  const b = $('btnFlip');
+  b.disabled = true;
+  S.flip = !S.flip;
+  blink = new BlinkGate(); S.dist = 0;
+  b.setAttribute('aria-pressed', String(S.flip));
+  b.textContent = S.flip ? 'Image retournée ✓ · toucher pour annuler' : 'Mon visage apparaît à l\'envers : retourner l\'image';
+  // Le suivi garde en mémoire le visage qu'il croyait voir : on le relance pour qu'il reparte de zéro.
+  if (landmarker && !SIM) {
+    const old = landmarker; landmarker = null;
+    try { old.close(); } catch { /* déjà fermé */ }
+    try { await makeLandmarker(S.delegate === 'CPU' ? 'CPU' : 'GPU'); } catch (e) { el.pvStatus.textContent = explain(e); }
+  }
+  b.disabled = false;
+});
 el.btnCalib.addEventListener('click', () => startSession('calib'));
 el.btnSeance.addEventListener('click', () => startSession('seance'));
 el.btnRetry.addEventListener('click', () => startSession('calib'));

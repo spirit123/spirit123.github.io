@@ -81,17 +81,25 @@ check('les iris sont rattachés au bon œil même si les numéros sont inversés
   const f2 = extractFeatures(sw, IMG_W, IMG_H).f;
   assert.ok(Math.abs(f1[0] - f2[0]) < 0.05 && Math.abs(f1[1] - f2[1]) < 0.05);
 });
-check('BlinkGate écarte un clignement et garde un regard vers le bas', () => {
-  const sim = new SimFace({ seed: 5 });
+check('BlinkGate écarte un clignement bref et accepte un regard durablement baissé', () => {
   const gate = new BlinkGate();
-  for (let i = 0; i < 30; i++) gate.update(extractFeatures(sim.frame(200, 400), IMG_W, IMG_H).open);
-  let downOk = 0;
-  for (let i = 0; i < 20; i++) if (gate.update(extractFeatures(sim.frame(200, 880), IMG_W, IMG_H).open)) downOk++;
-  assert.ok(downOk >= 19, 'regard en bas gardé : ' + downOk + '/20');
-  sim.blink = 5;
-  let closedSeen = 0;
-  for (let i = 0; i < 4; i++) if (!gate.update(extractFeatures(sim.frame(200, 400), IMG_W, IMG_H).open)) closedSeen++;
-  assert.ok(closedSeen >= 3, 'clignement vu : ' + closedSeen + '/4');
+  let t = 0; const step = (o) => gate.update(o, (t += 33));
+  for (let i = 0; i < 40; i++) step(0.30);
+  // clignement : 6 images presque fermées, puis réouverture
+  let seen = 0; for (let i = 0; i < 6; i++) if (!step(0.05)) seen++;
+  assert.equal(seen, 6, 'clignement vu sur ' + seen + '/6 images');
+  let after = 0; for (let i = 0; i < 10; i++) if (step(0.30)) after++;
+  assert.ok(after >= 6, 'réouverture acceptée : ' + after + '/10');
+  // regard vers le bas : l'ouverture tombe au tiers et y reste ; refusée au début, acceptée ensuite
+  const res = []; for (let i = 0; i < 60; i++) res.push(step(0.10));
+  assert.ok(res.slice(0, 10).every((v) => !v), 'le début de la baisse est écarté');
+  assert.ok(res.slice(30).every((v) => v), 'la baisse durable est acceptée après une seconde');
+  // visage simulé : clignement détecté
+  const sim = new SimFace({ seed: 5 }); const g2 = new BlinkGate();
+  for (let i = 0; i < 40; i++) g2.update(extractFeatures(sim.frame(200, 400), IMG_W, IMG_H).open);
+  sim.blink = 5; let closed = 0;
+  for (let i = 0; i < 4; i++) if (!g2.update(extractFeatures(sim.frame(200, 400), IMG_W, IMG_H).open)) closed++;
+  assert.ok(closed >= 3, 'clignement simulé vu : ' + closed + '/4');
 });
 check('FixationFilter : stable sur place, saut franc après 3 images ailleurs', () => {
   const f = new FixationFilter({ radius: 60, tau: 0.18, jumpN: 3 });

@@ -238,7 +238,7 @@ function onFrame(lm, W, H, now) {
   const m = lm ? extractFeatures(lm, W, H) : null;
   S.m = m;
   if (m) {
-    S.lastFaceAt = now; S.eyesOpen = blink.update(m.open);
+    S.lastFaceAt = now; S.eyesOpen = blink.update(m.open, now);
     const dcm = distanceCm(m.irisPx, H);
     if (dcm > 0) S.dist = S.dist ? S.dist * 0.9 + dcm * 0.1 : dcm;
   }

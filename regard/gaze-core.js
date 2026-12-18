@@ -138,17 +138,26 @@ export function distanceCm(irisPx, H) {
 // où elle s'effondre.
 // ---------------------------------------------------------------------------
 export class BlinkGate {
-  constructor() { this.base = 0; this.hold = 0; }
-  /** @returns true si les yeux sont assez ouverts pour mesurer */
-  update(open) {
-    if (!(open > 0)) { this.hold = 3; return false; }
-    if (!this.base) this.base = open;
-    this.base += (open - this.base) * (open > this.base ? 0.2 : 0.005);
-    // Seuil bas : regarder vers le bas referme déjà bien les paupières, sans être un clignement.
-    if (open < 0.3 * this.base) { this.hold = 3; return false; }
-    // Les quelques images où l'œil se rouvre sont écartées aussi.
-    if (this.hold > 0) { this.hold--; return false; }
-    return true;
+  /**
+   * Un clignement est bref ; regarder vers le bas referme aussi les paupières, mais durablement.
+   * On compare donc l'ouverture à sa médiane sur la dernière seconde : une chute brève est un clignement,
+   * une baisse qui dure devient la nouvelle référence.
+   */
+  constructor({ windowMs = 1200, ratio = 0.55, holdMs = 100 } = {}) {
+    this.windowMs = windowMs; this.ratio = ratio; this.holdMs = holdMs;
+    this.hist = []; this.t = 0; this.holdUntil = 0;
+  }
+  /** @param open ouverture des yeux ; @param tMs instant de l'image (à défaut : 33 ms après la précédente)
+   *  @returns true si les yeux sont assez ouverts pour mesurer */
+  update(open, tMs) {
+    const t = tMs === undefined ? this.t + 33 : tMs;
+    this.t = t;
+    if (!(open > 0)) { this.holdUntil = t + this.holdMs; return false; }
+    this.hist.push([t, open]);
+    while (this.hist.length > 1 && t - this.hist[0][0] > this.windowMs) this.hist.shift();
+    const ref = median(this.hist.map((h) => h[1]));
+    if (open < this.ratio * ref) { this.holdUntil = t + this.holdMs; return false; }
+    return t >= this.holdUntil;   // les quelques images où l'œil se rouvre sont écartées aussi
   }
 }
 

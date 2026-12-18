@@ -30,6 +30,7 @@ button{font:inherit;color:inherit;cursor:pointer}
 .primary:disabled{opacity:.38}
 .quiet{appearance:none;border:1px solid var(--filet);border-radius:999px;background:transparent;
   padding:.7rem 1.2rem;min-height:2.9rem;width:100%}
+.quiet:disabled{opacity:.38}
 .msg{min-height:1.5em;margin:.75rem 0 0;color:var(--gris);font-size:.95rem;text-align:center}
 .msg.err{color:var(--regard)}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
@@ -70,7 +71,7 @@ button{font:inherit;color:inherit;cursor:pointer}
 <style>
 #preview{overflow:auto;padding:calc(1rem + var(--haut)) 1.2rem calc(1.2rem + var(--bas))}
 #preview .col{margin:auto;width:100%;max-width:24rem;display:flex;flex-direction:column;gap:.7rem}
-#pv{width:min(100%,calc(44vh * .75));aspect-ratio:3/4;border-radius:14px;background:var(--papier-2);display:block;margin:0 auto}
+#pv{width:min(100%,calc(38vh * .75));aspect-ratio:3/4;border-radius:14px;background:var(--papier-2);display:block;margin:0 auto}
 #eyes{width:100%;aspect-ratio:4/1;border-radius:10px;background:var(--papier-2);display:block}
 .cap{font-size:.8rem;color:var(--gris);margin:-.35rem 0 0;text-align:center}
 #pvStatus{margin:.2rem 0 .1rem;font-weight:600;text-align:center;min-height:3em;display:flex;align-items:center;justify-content:center;text-wrap:balance}
@@ -83,8 +84,9 @@ button{font:inherit;color:inherit;cursor:pointer}
     <p class="cap">Gros plan : les cercles doivent coller à tes iris.</p>
     <p id="pvStatus" role="status">Je cherche ton visage…</p>
     <button id="btnCalib" class="primary" disabled>Calibrer · 25 secondes</button>
+    <button id="btnSeance" class="quiet" disabled>Séance de mesure · 1 minute</button>
     <button id="btnCam" class="quiet" hidden>Changer de caméra</button>
-    <p class="fine" style="margin-top:.2rem">13 points vont apparaître un à un. Fixe chacun jusqu'à ce qu'il parte.</p>
+    <p class="fine" style="margin-top:.2rem">Calibrer : 13 points à fixer un à un. La séance ajoute deux exercices enregistrés, pour améliorer le modèle.</p>
   </div>
 </section>
 
@@ -97,6 +99,11 @@ button{font:inherit;color:inherit;cursor:pointer}
   border:3px solid var(--regard);transform:scale(1);opacity:.9}
 #dot.go::after{animation:serre var(--duree,1.5s) linear forwards}
 @keyframes serre{from{transform:scale(1);opacity:.9}to{transform:scale(.2);opacity:1}}
+#dot.libre{transition:none}
+#dot.libre::after{transform:scale(.45)}
+#calibCard{position:absolute;inset:0;display:flex;flex-direction:column;justify-content:center;align-items:center;gap:.5rem;padding:2rem 1.8rem;text-align:center}
+#calibCard small{font:600 .8rem/1 var(--sans);letter-spacing:.08em;color:var(--regard)}
+#calibCard b{font:600 1.7rem/1.25 var(--serif);max-width:22rem;text-wrap:balance}
 #calibInfo{position:absolute;left:0;right:0;bottom:calc(18% + var(--bas));text-align:center;color:var(--gris);font-size:.95rem;padding:0 1.5rem;pointer-events:none}
 #calibInfo b{display:block;color:var(--encre);font-weight:600;min-height:1.5em}
 #calibCount{font-size:.85rem;opacity:.7;font-variant-numeric:tabular-nums}
@@ -106,6 +113,7 @@ button{font:inherit;color:inherit;cursor:pointer}
 <section id="calib" class="screen" hidden>
   <div id="dot" aria-hidden="true"></div>
   <div id="calibInfo"><b id="calibMsg"></b><span id="calibCount"></span></div>
+  <div id="calibCard" hidden><small id="cardStep"></small><b id="cardText"></b></div>
   <div id="calibFail" hidden>
     <h2>Calibration à refaire</h2>
     <p id="calibFailMsg" style="margin:0;color:var(--gris)"></p>
@@ -131,6 +139,8 @@ button{font:inherit;color:inherit;cursor:pointer}
 #carte strong{font-size:1.1rem}
 #stats{margin:.25rem 0 0;font-variant-numeric:tabular-nums;line-height:1.45}
 #stats div+div{color:var(--gris)}
+#carte .titre{display:flex;align-items:center;justify-content:center;gap:.7rem}
+#btnMesures{appearance:none;border:1px solid var(--filet);border-radius:999px;background:transparent;font-size:.8rem;padding:.3rem .8rem}
 #banner{position:absolute;left:.8rem;right:.8rem;bottom:calc(5.2rem + var(--bas));background:var(--encre);color:var(--papier);
   border-radius:14px;padding:.8rem 1rem;display:flex;gap:.8rem;align-items:center;justify-content:space-between;font-size:.92rem}
 #banner button{appearance:none;border:0;border-radius:999px;background:var(--papier);color:var(--encre);padding:.5rem .9rem;font-weight:600;white-space:nowrap}
@@ -154,7 +164,7 @@ button{font:inherit;color:inherit;cursor:pointer}
       <small id="zonesSub">Regarde une case pour l'allumer.</small>
     </div>
     <div id="carte" hidden>
-      <strong>Carte de précision</strong>
+      <div class="titre"><strong>Carte de précision</strong><button id="btnMesures">Mesures…</button></div>
       <small>Chaque trait va d'une cible à l'endroit où le modèle l'aurait placée.</small>
       <div id="stats"></div>
     </div>
@@ -168,6 +178,28 @@ button{font:inherit;color:inherit;cursor:pointer}
     </div>
     <button id="btnRecal">Recalibrer</button>
   </nav>
+</section>
+
+<!-- 5. Mesures : exporter ce qui a été enregistré -->
+<style>
+#mesures{overflow:auto;padding:calc(1.6rem + var(--haut)) 1.4rem calc(1.4rem + var(--bas))}
+#mesures .col{margin:auto;width:100%;max-width:25rem;display:flex;flex-direction:column;gap:.7rem}
+#mesures h2{font:600 2rem/1.1 var(--serif);margin:0}
+#mesInfo{margin:0 0 .4rem}
+#mesText{width:100%;height:9rem;font:12px/1.4 ui-monospace,monospace;border:1px solid var(--filet);border-radius:10px;background:var(--papier-2);color:var(--encre);padding:.6rem;user-select:text;-webkit-user-select:text}
+</style>
+<section id="mesures" class="screen" hidden>
+  <div class="col">
+    <h2>Mesures</h2>
+    <p id="mesInfo"></p>
+    <button id="btnZip" class="primary">Enregistrer le fichier</button>
+    <button id="btnCopy" class="quiet">Copier le résumé</button>
+    <p id="mesMsg" class="msg" role="status"></p>
+    <textarea id="mesText" readonly hidden aria-label="Résumé des mesures"></textarea>
+    <button id="btnMesSeance" class="quiet">Faire une séance de mesure · 1 minute</button>
+    <button id="btnMesBack" class="quiet">Voir le résultat</button>
+    <p class="fine">Le fichier ne contient que des nombres : la position des repères de tes yeux et de ton visage, image par image. Aucune image, et rien n'est envoyé par la page.</p>
+  </div>
 </section>
 
 <script type="module" src="./app.js"></script>

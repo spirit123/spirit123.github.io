@@ -40,10 +40,9 @@ const LAMBDAS = [0.003, 0.01, 0.03, 0.1, 0.3, 1];
 // ---------------------------------------------------------------------------
 // Mesures par image
 // ---------------------------------------------------------------------------
-function eyeMeasure(c1, c2, up, lo, iris) {
-  // a = coin de l'œil côté gauche de l'image, b = coin côté droit
-  let a = c1, b = c2;
-  if (a[0] > b[0]) { a = c2; b = c1; }
+function eyeMeasure(a, b, up, lo, iris) {
+  // a puis b : les deux coins de l'œil, toujours de la droite vers la gauche de la personne.
+  // L'axe suit donc le visage, que l'image le montre droit, couché ou à l'envers.
   const dx = b[0] - a[0], dy = b[1] - a[1];
   const w = Math.hypot(dx, dy);
   if (!(w > 6)) return null; // œil trop petit dans l'image pour mesurer quoi que ce soit
@@ -59,7 +58,8 @@ function eyeMeasure(c1, c2, up, lo, iris) {
  * @param lm  tableau de {x, y, z} normalisés (sortie MediaPipe)
  * @param W,H taille de l'image caméra en pixels
  * @returns null si le visage est inexploitable, sinon
- *          { f: Float64Array(14), open, eyeW, irisPx, eyes: [droit, gauche] }
+ *          { f: Float64Array(14), open, eyeW, irisPx, turn, eyes: [droit, gauche] }
+ *          turn : angle du visage dans l'image (0 = droit, ±π/2 = couché, π = à l'envers)
  */
 export function extractFeatures(lm, W, H) {
   if (!lm || lm.length < N_LANDMARKS) return null;
@@ -89,16 +89,16 @@ export function extractFeatures(lm, W, H) {
   if (!eR || !eL) return null;
 
   // Repère de la tête, à partir de quatre points du contour du visage (en 3D).
-  let X = sub3(p3(LM.SIDE_L), p3(LM.SIDE_R));
-  if (X[0] < 0) X = [-X[0], -X[1], -X[2]];
-  let Yt = sub3(p3(LM.CHIN), p3(LM.TOP));
-  if (Yt[1] < 0) Yt = [-Yt[0], -Yt[1], -Yt[2]];
-  X = norm3(X);
+  // Axes du visage : X de la droite vers la gauche de la personne, Y du front vers le menton.
+  const X = norm3(sub3(p3(LM.SIDE_L), p3(LM.SIDE_R)));
+  const Yt = sub3(p3(LM.CHIN), p3(LM.TOP));
   const Z = norm3(cross3(X, Yt));
   const Y = cross3(Z, X);
-  const yaw = Math.atan2(X[2], X[0]);
-  const pitch = Math.atan2(Y[2], Y[1]);
-  const roll = Math.atan2(X[1], X[0]);
+  const yaw = Math.asin(Math.max(-1, Math.min(1, X[2])));
+  const pitch = Math.asin(Math.max(-1, Math.min(1, Y[2])));
+  // Roulis compté depuis le quart de tour le plus proche : le téléphone peut être tenu dans les quatre sens.
+  const turn = Math.atan2(X[1], X[0]);
+  const roll = turn - Math.round(turn / (Math.PI / 2)) * (Math.PI / 2);
 
   const cx = ((mR[0] + mL[0]) / 2 - W / 2) / W;
   const cy = ((mR[1] + mL[1]) / 2 - H / 2) / W;
@@ -113,7 +113,7 @@ export function extractFeatures(lm, W, H) {
   const open = ((eR.lo - eR.up) + (eL.lo - eL.up)) / 2;
   // Diamètre horizontal de l'iris, en pixels de l'image (moyenne des deux yeux).
   const irisPx = (d(p2(LM.R_RING[0]), p2(LM.R_RING[2])) + d(p2(LM.L_RING[0]), p2(LM.L_RING[2]))) / 2;
-  return { f, open, eyeW: (eR.w + eL.w) / 2, irisPx, eyes: [eR, eL] };
+  return { f, open, eyeW: (eR.w + eL.w) / 2, irisPx, turn, eyes: [eR, eL] };
 }
 
 function sub3(a, b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; }
@@ -127,9 +127,10 @@ function norm3(a) { const n = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / 
  * Un iris humain mesure environ 11,7 mm. La focale est celle que suppose MediaPipe (champ vertical de 63°) :
  * avec une caméra plus grand-angle, la vraie distance est un peu plus courte.
  */
-export function distanceCm(irisPx, H) {
+export function distanceCm(irisPx, W, H) {
   if (!(irisPx > 2)) return NaN;
-  const focal = (H / 2) / Math.tan((63 / 2) * Math.PI / 180);
+  // La focale ne dépend pas du sens dans lequel on tient le téléphone : on la compte sur le grand côté de l'image.
+  const focal = (Math.max(W, H) / 2) / Math.tan((63 / 2) * Math.PI / 180);
   return focal * 1.17 / irisPx;
 }
 

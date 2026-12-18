@@ -16,7 +16,7 @@ for (const path of process.argv.slice(2)) {
     samples.push({ f: Float64Array.from(r[7], (v) => v / 1000), x: r[3], y: r[4], g: r[2] });
     const P = (k) => [r[8][3 * li[k]] / 1e4 * W, r[8][3 * li[k] + 1] / 1e4 * H];
     const dd = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
-    dists.push(distanceCm((dd(P(469), P(471)) + dd(P(474), P(476))) / 2, H));
+    dists.push(distanceCm((dd(P(469), P(471)) + dd(P(474), P(476))) / 2, W, H));
   }
   const res = calibrate(samples);
   const k = 0.0185, barH = 67;

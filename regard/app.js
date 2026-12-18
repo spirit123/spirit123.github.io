@@ -239,7 +239,7 @@ function onFrame(lm, W, H, now) {
   S.m = m;
   if (m) {
     S.lastFaceAt = now; S.eyesOpen = blink.update(m.open, now);
-    const dcm = distanceCm(m.irisPx, H);
+    const dcm = distanceCm(m.irisPx, W, H);
     if (dcm > 0) S.dist = S.dist ? S.dist * 0.9 + dcm * 0.1 : dcm;
   }
   if (S.screen === 'preview') drawPreview(m, W, H, now);
@@ -253,48 +253,58 @@ function onFrame(lm, W, H, now) {
 // ---------------------------------------------------------------------------
 // Aperçu : la caméra en miroir, et un gros plan des yeux pour juger le suivi
 // ---------------------------------------------------------------------------
-function drawEye(ctx, e, k, ox, oy, lw) {
-  const X = (p) => (p[0] - ox) * k, Y = (p) => (p[1] - oy) * k;
+function drawEye(ctx, e, lw) {
+  // Tracé dans les coordonnées de l'image caméra ; lw : épaisseur du trait dans ces mêmes unités.
   ctx.lineWidth = lw; ctx.lineCap = 'round';
   ctx.strokeStyle = 'rgba(255,255,255,.9)';
-  ctx.beginPath(); ctx.moveTo(X(e.a), Y(e.a)); ctx.lineTo(X(e.b), Y(e.b)); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(e.a[0], e.a[1]); ctx.lineTo(e.b[0], e.b[1]); ctx.stroke();
   ctx.strokeStyle = COLOR.regard;
-  ctx.beginPath(); ctx.arc(X(e.iris), Y(e.iris), e.w * 0.2 * k, 0, 6.2832); ctx.stroke();
+  ctx.beginPath(); ctx.arc(e.iris[0], e.iris[1], e.w * 0.2, 0, 6.2832); ctx.stroke();
   ctx.fillStyle = COLOR.regard;
-  ctx.beginPath(); ctx.arc(X(e.iris), Y(e.iris), lw * 1.1, 0, 6.2832); ctx.fill();
+  ctx.beginPath(); ctx.arc(e.iris[0], e.iris[1], lw * 1.1, 0, 6.2832); ctx.fill();
 }
 
+/** Place le point (cx, cy) de l'image caméra au centre du canevas, à l'échelle k, tourné de -ang, en miroir. */
+function viewTransform(ctx, cw, ch, cx, cy, k, ang) {
+  ctx.translate(cw / 2, ch / 2); ctx.scale(-k, k); ctx.rotate(-ang); ctx.translate(-cx, -cy);
+}
+
+let viewQuarter = 0; // sens du visage dans l'image, en quarts de tour (0 = droit)
 function drawPreview(m, W, H, now) {
   const pv = el.pv, ey = el.eyes;
-  const ph = Math.round(360 * H / W);
+  // Téléphone tenu de côté ou à l'envers : on redresse l'aperçu pour que le visage reste droit.
+  if (m) viewQuarter = Math.round(m.turn / (Math.PI / 2));
+  const odd = viewQuarter % 2 !== 0;
+  const vw = odd ? H : W, vh = odd ? W : H;           // taille de l'image une fois redressée
+  const ph = Math.round(360 * vh / vw);
   if (pv.height !== ph) {
     pv.height = ph;
-    pv.style.aspectRatio = `${W} / ${H}`;
-    pv.style.width = `min(100%, calc(44vh * ${(W / H).toFixed(4)}))`;
+    pv.style.aspectRatio = `${vw} / ${vh}`;
+    pv.style.width = `min(100%, calc(38vh * ${(vw / vh).toFixed(4)}))`;
   }
   const ctx = pv.getContext('2d');
-  const cw = pv.width, ch = pv.height;
+  const cw = pv.width, ch = pv.height, k = cw / vw;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#d6cfbd'; ctx.fillRect(0, 0, cw, ch);
   ctx.save();
-  ctx.translate(cw, 0); ctx.scale(-1, 1); // miroir, comme un selfie
-  if (SIM) { ctx.fillStyle = '#d6cfbd'; ctx.fillRect(0, 0, cw, ch); } else ctx.drawImage(video, 0, 0, cw, ch);
-  if (m) for (const e of m.eyes) drawEye(ctx, e, cw / W, 0, 0, 1.5);
+  viewTransform(ctx, cw, ch, W / 2, H / 2, k, viewQuarter * Math.PI / 2);
+  if (!SIM) ctx.drawImage(video, 0, 0, W, H);
+  if (m) for (const e of m.eyes) drawEye(ctx, e, 1.5 / k);
   ctx.restore();
 
+  // Gros plan : bande alignée sur la ligne des yeux, quel que soit leur sens dans l'image.
   const ectx = ey.getContext('2d');
   const ew = ey.width, eh = ey.height;
+  ectx.setTransform(1, 0, 0, 1, 0, 0);
   ectx.fillStyle = '#e7e0cf'; ectx.fillRect(0, 0, ew, eh);
   if (m) {
-    const xs = [m.eyes[0].a[0], m.eyes[0].b[0], m.eyes[1].a[0], m.eyes[1].b[0]];
-    const ys = [m.eyes[0].a[1], m.eyes[0].b[1], m.eyes[1].a[1], m.eyes[1].b[1]];
-    const minX = Math.min(...xs), maxX = Math.max(...xs);
-    const cy = ys.reduce((a, b) => a + b, 0) / 4;
-    const sw = (maxX - minX) * 1.45, sh = sw * eh / ew;
-    const sx = (minX + maxX) / 2 - sw / 2, sy = cy - sh / 2;
-    const k = ew / sw;
+    const r = m.eyes[0].a, l = m.eyes[1].b;            // coins externes : œil droit, œil gauche
+    const span = Math.hypot(l[0] - r[0], l[1] - r[1]);
+    const ke = ew / (span * 1.45);
     ectx.save();
-    ectx.translate(ew, 0); ectx.scale(-1, 1);
-    if (!SIM) ectx.drawImage(video, sx, sy, sw, sh, 0, 0, ew, eh);
-    for (const e of m.eyes) drawEye(ectx, e, k, sx, sy, 2.5);
+    viewTransform(ectx, ew, eh, (r[0] + l[0]) / 2, (r[1] + l[1]) / 2, ke, Math.atan2(l[1] - r[1], l[0] - r[0]));
+    if (!SIM) ectx.drawImage(video, 0, 0, W, H);
+    for (const e of m.eyes) drawEye(ectx, e, 2.5 / ke);
     ectx.restore();
   }
 

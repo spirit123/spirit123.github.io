@@ -101,6 +101,24 @@ check('BlinkGate écarte un clignement bref et accepte un regard durablement bai
   for (let i = 0; i < 4; i++) if (!g2.update(extractFeatures(sim.frame(200, 400), IMG_W, IMG_H).open)) closed++;
   assert.ok(closed >= 3, 'clignement simulé vu : ' + closed + '/4');
 });
+check('téléphone tenu dans les quatre sens : mêmes mesures des yeux, visage droit, couché ou à l\'envers', () => {
+  const sim = new SimFace({ seed: 8, noise: 0, fixNoise: 0, sway: { pos: 0, ang: 0 } });
+  const lm = sim.frame(120, 700);
+  const ref = extractFeatures(lm, IMG_W, IMG_H);
+  // quart de tour de l'image : (x, y) -> (1 - y, x), largeur et hauteur échangées ; z reste en pixels
+  const quarter = (pts, W, H) => pts.map((q) => ({ x: 1 - q.y, y: q.x, z: q.z * W / H }));
+  let cur = lm, W = IMG_W, H = IMG_H;
+  for (let k = 1; k <= 3; k++) {
+    cur = quarter(cur, W, H); [W, H] = [H, W];
+    const m = extractFeatures(cur, W, H);
+    assert.ok(m, 'visage tourné de ' + 90 * k + '° : mesures obtenues');
+    for (let j = 0; j < 8; j++) assert.ok(Math.abs(m.f[j] - ref.f[j]) < 1e-6, `mesure ${j} à ${90 * k}° : ${m.f[j]} au lieu de ${ref.f[j]}`);
+    for (const j of [8, 9, 10]) assert.ok(Math.abs(m.f[j] - ref.f[j]) < 1e-6, `pose ${j} à ${90 * k}°`);
+    assert.ok(Math.abs(distanceCm(m.irisPx, W, H) - distanceCm(ref.irisPx, IMG_W, IMG_H)) < 1e-6, 'distance inchangée');
+    const quarterTurns = Math.round(m.turn / (Math.PI / 2));
+    assert.equal(((quarterTurns % 4) + 4) % 4, k, 'sens du visage reconnu');
+  }
+});
 check('FixationFilter : stable sur place, saut franc après 3 images ailleurs', () => {
   const f = new FixationFilter({ radius: 60, tau: 0.18, jumpN: 3 });
   let p;
@@ -125,10 +143,10 @@ check('suggestGrid : cases d\'au moins trois fois l\'erreur, axe par axe', () =>
 check('distanceCm : le visage simulé à 30 cm est vu à 30 cm', () => {
   const sim = new SimFace({ seed: 6, noise: 0, fixNoise: 0, sway: { pos: 0, ang: 0 }, dist: 30 });
   const m = extractFeatures(sim.frame(200, 400), IMG_W, IMG_H);
-  const dcm = distanceCm(m.irisPx, IMG_H);
+  const dcm = distanceCm(m.irisPx, IMG_W, IMG_H);
   assert.ok(Math.abs(dcm - 30) < 2.5, 'distance ' + dcm.toFixed(1));
   const far = new SimFace({ seed: 6, noise: 0, fixNoise: 0, sway: { pos: 0, ang: 0 }, dist: 55 });
-  const dfar = distanceCm(extractFeatures(far.frame(200, 400), IMG_W, IMG_H).irisPx, IMG_H);
+  const dfar = distanceCm(extractFeatures(far.frame(200, 400), IMG_W, IMG_H).irisPx, IMG_W, IMG_H);
   assert.ok(Math.abs(dfar - 55) < 4, 'distance ' + dfar.toFixed(1));
 });
 check('calibrate donne l\'erreur en largeur et en hauteur', () => {

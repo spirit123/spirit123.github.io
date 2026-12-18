@@ -3,7 +3,7 @@
 
 import {
   extractFeatures, calibrate, predict, FixationFilter, pickZone, BlinkGate,
-  CALIB_TARGETS, suggestGrid, median,
+  CALIB_TARGETS, suggestGrid, median, distanceCm,
 } from './gaze-core.js';
 
 const qs = new URLSearchParams(location.search);
@@ -14,9 +14,11 @@ const FORCE_CPU = qs.has('cpu');
 const CDN = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.4.0';
 const MODEL = 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
 
-// Taille approximative d'un pixel CSS sur un téléphone Android (base 160 points par pouce).
-// Le halo dessiné à l'écran, lui, a la vraie taille ; les centimètres sont indicatifs.
-const CM_PER_PX = 0.0159;
+// Taille approximative d'un pixel CSS : environ 0,016 cm sur un téléphone, un peu plus sur un grand écran
+// (tablette, téléphone déplié). Le halo dessiné à l'écran, lui, a la vraie taille ; les centimètres sont indicatifs.
+const CM_PER_PX = Math.min(screen.width, screen.height) >= 600 ? 0.0185 : 0.0159;
+// Distance conseillée (cm, estimée d'après la taille de l'iris) : l'erreur à l'écran grandit avec la distance.
+const DIST = { near: 24, far: 42 };
 
 // Durées de la calibration, par cible (ms).
 const T = { move: 400, settle: 600, collect: 900, collectMax: 2600, firstExtra: 900, minSamples: 10 };
@@ -47,6 +49,7 @@ const S = {
   screen: 'home', fps: 0, lastFrameAt: 0, lastFaceAt: -1e9,
   m: null, eyesOpen: true, delegate: '', frameW: 0, frameH: 0, statusAt: 0, detectErrors: 0,
   raw: null, // dernière sortie brute du suivi : repères, matrice de pose, expressions
+  dist: 0,   // distance yeux-caméra lissée (cm)
 };
 // Calibration en cours
 const C = { active: false, idx: -1, phase: '', t0: 0, tc: 0, n: 0, ring: false, lost: false, samples: [], pts: [], vw: 0, vh: 0 };
@@ -59,7 +62,7 @@ const REC = { kind: '', t0: 0, startedAt: '', frames: [], bsIdx: null };
 // Regard en direct
 const G = {
   cal: null, vw: 0, vh: 0, filter: null, gaze: null, raw: null, mode: 'point',
-  presets: [], preset: 0, zone: -1, zoneSince: 0, lit: new Set(), head: null,
+  presets: [], preset: 0, zone: -1, zoneSince: 0, lit: new Set(), head: null, dist: 0,
 };
 let blink = new BlinkGate();
 window.__regard = { S, C, G, SEQ, REC };
@@ -226,9 +229,16 @@ function onFrame(lm, W, H, now) {
   S.lastFrameAt = now; S.frameW = W; S.frameH = H;
   const m = lm ? extractFeatures(lm, W, H) : null;
   S.m = m;
-  if (m) { S.lastFaceAt = now; S.eyesOpen = blink.update(m.open); }
+  if (m) {
+    S.lastFaceAt = now; S.eyesOpen = blink.update(m.open);
+    const dcm = distanceCm(m.irisPx, H);
+    if (dcm > 0) S.dist = S.dist ? S.dist * 0.9 + dcm * 0.1 : dcm;
+  }
   if (S.screen === 'preview') drawPreview(m, W, H, now);
-  else if (S.screen === 'calib') recordFrame(m, now, calibStep(m, now));
+  else if (S.screen === 'calib') {
+    const before = C.active ? C.idx : -1;   // cible en cours avant que la calibration n'avance
+    recordFrame(m, now, calibStep(m, now), before);
+  }
   else if (S.screen === 'live') liveStep(m, now);
 }
 
@@ -286,11 +296,13 @@ function drawPreview(m, W, H, now) {
     let txt, ok = false;
     if (!seen) {
       txt = cams.length > 1 ? 'Je cherche ton visage… S\'il n\'apparaît pas, change de caméra.' : 'Je cherche ton visage…';
-    } else if (m.eyeW < 30) {
-      txt = 'Rapproche-toi un peu : tes yeux sont petits dans l\'image.';
+    } else if (m.eyeW < 30 || S.dist > DIST.far) {
+      txt = `Tu es à environ ${Math.round(S.dist)} cm. Rapproche-toi vers 30 à 35 cm : plus près, c'est plus précis.`;
+    } else if (S.dist < DIST.near) {
+      txt = `Un peu trop près, à environ ${Math.round(S.dist)} cm : recule légèrement.`;
     } else {
       ok = true;
-      txt = `Visage et iris suivis · ${Math.round(S.fps)} images/s`;
+      txt = `Visage et iris suivis · à environ ${Math.round(S.dist)} cm · ${Math.round(S.fps)} images/s`;
     }
     el.pvStatus.textContent = txt;
     el.pvStatus.classList.toggle('ok', ok);
@@ -384,7 +396,7 @@ function calibStep(m, now) {
   let kept = false;
   if (m && S.eyesOpen) {
     const [x, y] = C.pts[C.idx];
-    C.samples.push({ f: m.f, x, y, g: C.idx });
+    C.samples.push({ f: m.f, x, y, g: C.idx, dist: S.dist });
     C.n++; kept = true;
   }
   const tc = now - C.tc;
@@ -458,6 +470,7 @@ function finishCalibration() {
   }
   G.cal = res; G.vw = C.vw; G.vh = C.vh;
   G.head = headSpread(C.samples);
+  G.dist = median(C.samples.map((q) => q.dist));
   G.filter = new FixationFilter({ radius: clamp(2.5 * res.jitter, 36, 0.22 * Math.min(C.vw, C.vh)) });
   G.gaze = null; G.raw = null;
   setupGrid();
@@ -491,9 +504,10 @@ function recStart(kind) {
 }
 
 /** Une ligne par image de la caméra pendant un exercice : 0 = points, 1 = poursuite, 2 = tête. */
-function recordFrame(m, now, kept) {
+function recordFrame(m, now, kept, before) {
   let ex = -1, g = -1, pos = null;
-  if (SEQ.stage === 'points' && C.active && C.idx >= 0) { ex = 0; g = C.idx; pos = C.pts[C.idx]; }
+  if (kept && before >= 0) { ex = 0; g = before; pos = C.pts[before]; } // retenue pour la cible qui vient de finir
+  else if (SEQ.stage === 'points' && C.active && C.idx >= 0) { ex = 0; g = C.idx; pos = C.pts[C.idx]; }
   else if (SEQ.stage === 'pursuit') { ex = 1; pos = pursuitPos(now); }
   else if (SEQ.stage === 'wiggle' && now >= WG.t0) { ex = 2; pos = centre(); }
   if (ex < 0) return;
@@ -529,18 +543,18 @@ function buildExport() {
   const set = track ? track.getSettings() : {};
   const c = G.cal;
   return {
-    format: 'regard-mesures', version: 1, date: REC.startedAt, kind: REC.kind,
+    format: 'regard-mesures', version: 2, date: REC.startedAt, kind: REC.kind,
     meta: {
       userAgent: navigator.userAgent, vw: C.vw, vh: C.vh, dpr: window.devicePixelRatio,
       screen: [screen.width, screen.height], orientation: (screen.orientation && screen.orientation.type) || '',
       frame: [S.frameW, S.frameH], fps: Math.round(S.fps * 10) / 10, delegate: S.delegate,
       camera: { label: track ? track.label : '', width: set.width, height: set.height, frameRate: set.frameRate, facingMode: set.facingMode },
-      cameras: cams.map((d) => d.label), cameraIndex: camIndex, cmPerPxAssumed: CM_PER_PX,
+      cameras: cams.map((d) => d.label), cameraIndex: camIndex, cmPerPxAssumed: CM_PER_PX, distanceCm: Math.round(G.dist * 10) / 10,
     },
     timings: T, targets: C.pts,
     pursuit: { t0_ms: Math.round(P.t0 - REC.t0), ...{ lead: P.lead, dur: P.dur, cx: P.cx, cy: P.cy, ax: P.ax, ay: P.ay }, formula: 'x = cx + ax*sin(3wt), y = cy + ay*sin(2wt), w = 2*pi/dur' },
     wiggle: { t0_ms: Math.round(WG.t0 - REC.t0), dur: WG.dur },
-    calibration: c ? { set: c.setName, lambda: c.lambda, cvErrPx: c.cvErr, jitterPx: c.jitter, alt: c.alt, perTarget: c.perTarget, nSamples: c.nSamples, nTargets: c.nTargets, head: G.head } : null,
+    calibration: c ? { set: c.setName, lambda: c.lambda, cvErrPx: c.cvErr, cvErrXPx: c.cvErrX, cvErrYPx: c.cvErrY, jitterPx: c.jitter, alt: c.alt, perTarget: c.perTarget, nSamples: c.nSamples, nTargets: c.nTargets, head: G.head } : null,
     columns: REC_COLUMNS, landmarkIndex: REC_LM, blendshapeNames: REC_BS,
     frames: REC.frames,
   };
@@ -550,11 +564,11 @@ function buildSummary() {
   const c = G.cal, px = (v) => `${Math.round(v)} px`, rg = (r, d = 1) => `${r[0].toFixed(d)}…${r[1].toFixed(d)}`;
   const n = recCounts();
   const out = [
-    'Regard · résumé des mesures · v1',
+    'Regard · résumé des mesures · v2',
     `écran ${C.vw}×${C.vh} px CSS · dpr ${window.devicePixelRatio} · caméra ${S.frameW}×${S.frameH} · ${Math.round(S.fps)} img/s · ${S.delegate}`,
     `images : points ${n[0]} · poursuite ${n[1]} · tête ${n[2]}`,
   ];
-  if (c) out.push(`validation croisée : yeux ${px(c.alt.yeux)} · yeux+tête ${px(c.alt['yeux+tête'])} → « ${c.setName} », λ ${c.lambda} · tremblement ${px(c.jitter)}`);
+  if (c) out.push(`validation croisée : yeux ${px(c.alt.yeux)} · yeux+tête ${px(c.alt['yeux+tête'])} → « ${c.setName} », λ ${c.lambda} · largeur ${px(c.cvErrX)} · hauteur ${px(c.cvErrY)} · tremblement ${px(c.jitter)} · distance ≈ ${Math.round(G.dist)} cm`);
   const h = G.head;
   if (h) out.push(`tête, médianes par cible : lacet ${rg(h.yaw)}° · tangage ${rg(h.pitch)}° · roulis ${rg(h.roll)}° · cx ${rg(h.cx, 3)} · cy ${rg(h.cy, 3)} · taille ${rg(h.sc, 3)}`);
   out.push('cible x y | écart hors apprentissage dx dy | médianes des 14 mesures ×1000');
@@ -650,7 +664,7 @@ function zonesHeight() { return innerHeight - el.bar.offsetHeight; }
 function setupGrid() {
   const h = G.vh - (el.bar.offsetHeight || 67);
   G.presets = gridPresets(G.vw, h);
-  const s = suggestGrid(G.cal.cvErr, G.vw, h);
+  const s = suggestGrid(G.cal.cvErrX, G.cal.cvErrY, G.vw, h);
   let pick = 0;
   G.presets.forEach(([c, r], i) => { if (c <= s.cols && r <= s.rows) pick = i; });
   setPreset(pick);
@@ -685,19 +699,18 @@ function setMode(mode) {
 }
 
 function renderResult() {
-  const cmv = G.cal.cvErr * CM_PER_PX;
-  el.errMain.textContent = `Précision estimée ≈ ${fr(cmv)} cm`;
-  const verdict = cmv <= 1 ? 'Très net : tu peux viser de petites zones.'
-    : cmv <= 2 ? 'Net : bon pour des zones et de gros boutons.'
-    : cmv <= 3.5 ? 'Flou mais utilisable : vise de grandes zones.'
-    : 'Trop flou ici : plus de lumière, téléphone plus près et stable, puis recalibre.';
-  el.errSub.textContent = `Le halo rouge a cette taille. ${verdict}`;
+  const c = G.cal;
+  el.errMain.textContent = `Précision estimée ≈ ${fr(c.cvErr * CM_PER_PX)} cm`;
+  let sub = `≈ ${fr(c.cvErrX * CM_PER_PX)} cm en largeur · ${fr(c.cvErrY * CM_PER_PX)} cm en hauteur`;
+  if (G.dist) sub += ` · à environ ${Math.round(G.dist)} cm`;
+  sub += G.dist > DIST.far ? '. Plus près, ce sera plus précis.' : '. Le halo rouge montre cette marge.';
+  el.errSub.textContent = sub;
 }
 
 function renderStats() {
   const c = G.cal;
   const lines = [
-    `≈ ${fr(c.cvErr * CM_PER_PX)} cm · ${Math.round(c.cvErr)} px · ${Math.round(100 * c.cvErr / G.vw)} % de la largeur`,
+    `≈ ${fr(c.cvErr * CM_PER_PX)} cm (largeur ${fr(c.cvErrX * CM_PER_PX)} · hauteur ${fr(c.cvErrY * CM_PER_PX)}) · ${Math.round(c.cvErr)} px · à environ ${Math.round(G.dist)} cm`,
     `tremblement ≈ ${fr(c.jitter * CM_PER_PX)} cm · modèle « ${c.setName} » · ${c.nSamples} images · ${Math.round(S.fps)} images/s · ${S.delegate} · ${S.frameW}×${S.frameH}`,
   ];
   if (G.head) {
@@ -729,11 +742,12 @@ function drawLive(now) {
     const [x, y] = G.gaze;
     ctx.globalAlpha = lost ? 0.35 : 1;
     if (G.mode === 'point') {
-      const R = clamp(G.cal.cvErr, 16, 0.3 * Math.min(w, h));
+      // Halo d'incertitude : une ellipse, car la largeur est mieux connue que la hauteur.
+      const rx = clamp(1.5 * G.cal.cvErrX, 14, 0.3 * w), ry = clamp(1.5 * G.cal.cvErrY, 14, 0.3 * h);
       ctx.fillStyle = 'rgba(217,72,43,.16)';
-      ctx.beginPath(); ctx.arc(x, y, R, 0, 6.2832); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(x, y, rx, ry, 0, 0, 6.2832); ctx.fill();
       ctx.strokeStyle = COLOR.regard; ctx.lineWidth = 1.5;
-      ctx.beginPath(); ctx.arc(x, y, R, 0, 6.2832); ctx.stroke();
+      ctx.beginPath(); ctx.ellipse(x, y, rx, ry, 0, 0, 6.2832); ctx.stroke();
     }
     ctx.fillStyle = COLOR.regard;
     ctx.beginPath(); ctx.arc(x, y, G.mode === 'point' ? 7 : 5, 0, 6.2832); ctx.fill();

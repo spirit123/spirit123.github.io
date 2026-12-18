@@ -59,7 +59,7 @@ function eyeMeasure(c1, c2, up, lo, iris) {
  * @param lm  tableau de {x, y, z} normalisés (sortie MediaPipe)
  * @param W,H taille de l'image caméra en pixels
  * @returns null si le visage est inexploitable, sinon
- *          { f: Float64Array(14), open, eyeW, eyes: [droit, gauche] }
+ *          { f: Float64Array(14), open, eyeW, irisPx, eyes: [droit, gauche] }
  */
 export function extractFeatures(lm, W, H) {
   if (!lm || lm.length < N_LANDMARKS) return null;
@@ -111,7 +111,9 @@ export function extractFeatures(lm, W, H) {
     f[i] = raw[i] * SCALE[i];
   }
   const open = ((eR.lo - eR.up) + (eL.lo - eL.up)) / 2;
-  return { f, open, eyeW: (eR.w + eL.w) / 2, eyes: [eR, eL] };
+  // Diamètre horizontal de l'iris, en pixels de l'image (moyenne des deux yeux).
+  const irisPx = (d(p2(LM.R_RING[0]), p2(LM.R_RING[2])) + d(p2(LM.L_RING[0]), p2(LM.L_RING[2]))) / 2;
+  return { f, open, eyeW: (eR.w + eL.w) / 2, irisPx, eyes: [eR, eL] };
 }
 
 function sub3(a, b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; }
@@ -119,6 +121,17 @@ function cross3(a, b) {
   return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 }
 function norm3(a) { const n = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / n, a[1] / n, a[2] / n]; }
+
+/**
+ * Distance approximative entre les yeux et la caméra, en cm, d'après la taille de l'iris dans l'image.
+ * Un iris humain mesure environ 11,7 mm. La focale est celle que suppose MediaPipe (champ vertical de 63°) :
+ * avec une caméra plus grand-angle, la vraie distance est un peu plus courte.
+ */
+export function distanceCm(irisPx, H) {
+  if (!(irisPx > 2)) return NaN;
+  const focal = (H / 2) / Math.tan((63 / 2) * Math.PI / 180);
+  return focal * 1.17 / irisPx;
+}
 
 // ---------------------------------------------------------------------------
 // Clignements : on suit l'ouverture habituelle des yeux et on écarte les images
@@ -267,12 +280,15 @@ function looError(groups, sel, lambda) {
     per.push({ g, x: held[0].x, y: held[0].y, px, py, err: Math.hypot(px - held[0].x, py - held[0].y) });
   }
   const mean = per.reduce((a, p) => a + p.err, 0) / per.length;
-  return { mean, per };
+  const ax = per.reduce((a, p) => a + Math.abs(p.px - p.x), 0) / per.length;
+  const ay = per.reduce((a, p) => a + Math.abs(p.py - p.y), 0) / per.length;
+  return { mean, ax, ay, per };
 }
 
 /**
  * @param samples [{f, x, y, g}]  g : numéro de la cible
- * @returns { ok, reason?, model, setName, lambda, cvErr, perTarget, jitter, nTargets, nSamples }
+ * @returns { ok, reason?, model, setName, lambda, cvErr, cvErrX, cvErrY, perTarget, jitter, nTargets, nSamples }
+ *          cvErr : erreur moyenne en distance ; cvErrX, cvErrY : erreur moyenne en largeur et en hauteur.
  */
 export function calibrate(samples, { minPerTarget = 6, minTargets = 7 } = {}) {
   const raw = groupByTarget(samples);
@@ -312,7 +328,7 @@ export function calibrate(samples, { minPerTarget = 6, minTargets = 7 } = {}) {
 
   return {
     ok: true, model, setName: pick.name, lambda: pick.lambda,
-    cvErr: pick.cv.mean, perTarget: pick.cv.per, jitter: median(spreads),
+    cvErr: pick.cv.mean, cvErrX: pick.cv.ax, cvErrY: pick.cv.ay, perTarget: pick.cv.per, jitter: median(spreads),
     nTargets: groups.size, nSamples: all.length,
     alt: { yeux: best.yeux.cv.mean, 'yeux+tête': best['yeux+tête'].cv.mean },
   };
@@ -377,12 +393,14 @@ export const CALIB_TARGETS = [
   [0.29, 0.285], [0.71, 0.715], [0.71, 0.285], [0.29, 0.715],
 ];
 
-/** Suggère une grille dont les cases font au moins ~2,6 fois l'erreur estimée. */
-export function suggestGrid(errPx, W, H) {
-  const cell = Math.max(errPx * 2.6, 40);
-  const cols = Math.min(6, Math.max(1, Math.floor(W / cell)));
-  const rows = Math.min(8, Math.max(1, Math.floor(H / cell)));
-  return { cols: Math.max(cols, 2), rows: Math.max(rows, 2) };
+/**
+ * Suggère une grille dont chaque case fait au moins trois fois l'erreur moyenne, axe par axe.
+ * Sur de vraies données, la largeur est nettement plus précise que la hauteur : d'où des cases plus hautes que larges.
+ */
+export function suggestGrid(errX, errY, W, H) {
+  const cols = Math.min(6, Math.max(2, Math.floor(W / Math.max(errX * 3, 40))));
+  const rows = Math.min(8, Math.max(2, Math.floor(H / Math.max(errY * 3, 40))));
+  return { cols, rows };
 }
 
 export { median };

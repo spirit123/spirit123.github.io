@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import {
   LM, extractFeatures, calibrate, predict, fitRidge, FixationFilter, pickZone, BlinkGate,
-  CALIB_TARGETS, suggestGrid, median,
+  CALIB_TARGETS, suggestGrid, median, distanceCm,
 } from '../regard/gaze-core.js';
 import { SimFace } from '../regard/sim.js';
 
@@ -108,9 +108,25 @@ check('pickZone : marge anti-clignotement sur les frontières', () => {
   assert.equal(pickZone(0, 125, 50, 3, 3, 300, 300), 1, 'nettement dans la case voisine : on change');
   assert.equal(pickZone(8, -50, 900, 3, 3, 300, 300), 6, 'hors écran : case la plus proche');
 });
-check('suggestGrid donne des cases plus grandes que l\'erreur', () => {
-  const g = suggestGrid(100, 412, 915);
-  assert.ok(412 / g.cols >= 200 || g.cols === 2); assert.ok(g.rows >= 2 && g.rows <= 8);
+check('suggestGrid : cases d\'au moins trois fois l\'erreur, axe par axe', () => {
+  const g = suggestGrid(57, 68, 752, 767);
+  assert.deepEqual(g, { cols: 4, rows: 3 });
+  assert.deepEqual(suggestGrid(500, 500, 412, 915), { cols: 2, rows: 2 });
+  assert.deepEqual(suggestGrid(5, 5, 412, 915), { cols: 6, rows: 8 });
+});
+check('distanceCm : le visage simulé à 30 cm est vu à 30 cm', () => {
+  const sim = new SimFace({ seed: 6, noise: 0, fixNoise: 0, sway: { pos: 0, ang: 0 }, dist: 30 });
+  const m = extractFeatures(sim.frame(200, 400), IMG_W, IMG_H);
+  const dcm = distanceCm(m.irisPx, IMG_H);
+  assert.ok(Math.abs(dcm - 30) < 2.5, 'distance ' + dcm.toFixed(1));
+  const far = new SimFace({ seed: 6, noise: 0, fixNoise: 0, sway: { pos: 0, ang: 0 }, dist: 55 });
+  const dfar = distanceCm(extractFeatures(far.frame(200, 400), IMG_W, IMG_H).irisPx, IMG_H);
+  assert.ok(Math.abs(dfar - 55) < 4, 'distance ' + dfar.toFixed(1));
+});
+check('calibrate donne l\'erreur en largeur et en hauteur', () => {
+  const sim = new SimFace({ seed: 21 });
+  const res = calibrate(runCalibration(sim));
+  assert.ok(res.ok && res.cvErrX > 0 && res.cvErrY > 0 && res.cvErrX <= res.cvErr && res.cvErrY <= res.cvErr);
 });
 
 console.log('\n== Chaîne complète sur visage simulé ==');

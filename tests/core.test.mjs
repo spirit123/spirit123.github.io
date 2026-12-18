@@ -2,8 +2,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
-  LM, extractFeatures, calibrate, predict, fitRidge, FixationFilter, pickZone, BlinkGate,
-  CALIB_TARGETS, suggestGrid, median, distanceCm,
+  LM, extractFeatures, calibrate, calibrateQuick, predict, fitRidge, FixationFilter, pickZone, BlinkGate,
+  CALIB_TARGETS, QUICK_TARGETS, suggestGrid, median, distanceCm, poseOf, poseChange, POSE_LIMITS,
 } from '../regard/gaze-core.js';
 import { SimFace } from '../regard/sim.js';
 
@@ -154,6 +154,44 @@ check('calibrate donne l\'erreur en largeur et en hauteur', () => {
   const sim = new SimFace({ seed: 21 });
   const res = calibrate(runCalibration(sim));
   assert.ok(res.ok && res.cvErrX > 0 && res.cvErrY > 0 && res.cvErrX <= res.cvErr && res.cvErrY <= res.cvErr);
+});
+check('recalibration courte : centre et quatre coins suffisent, et il les faut tous', () => {
+  const sim = new SimFace({ seed: 33 });
+  const samples = runCalibration(sim);
+  const full = calibrate(samples), quick = calibrateQuick(samples.filter((s) => s.g < QUICK_TARGETS));
+  assert.ok(quick.ok && quick.quick && quick.nTargets === 5 && quick.lambda === 0.1 && quick.setName === 'yeux');
+  const eFull = testError(sim, full.model, 150).mean, eQuick = testError(sim, quick.model, 150).mean;
+  assert.ok(eQuick < 1.5 * eFull + 10, `courte ${eQuick.toFixed(0)} px contre complète ${eFull.toFixed(0)} px`);
+  assert.ok(quick.check < 80, 'le centre est retrouvé depuis les coins : ' + quick.check.toFixed(0) + ' px');
+  const sans = calibrateQuick(samples.filter((s) => s.g < QUICK_TARGETS && s.g !== 3));
+  assert.ok(!sans.ok && sans.reason === 'cibles' && sans.nTargets === 4, 'un coin manquant doit faire échouer');
+  // Regard resté au centre pendant tout l'exercice : le contrôle au centre doit s'en apercevoir.
+  const still = [];
+  CALIB_TARGETS.slice(0, QUICK_TARGETS).forEach(([fx, fy], g) => {
+    for (let i = 0; i < 27; i++) { const m = extractFeatures(sim.frame(0.5 * sim.vw, 0.5 * sim.vh), IMG_W, IMG_H); still.push({ f: m.f, x: fx * sim.vw, y: fy * sim.vh, g }); }
+  });
+  const bad = calibrateQuick(still), side = Math.min(sim.vw, sim.vh);
+  assert.ok(quick.fit < 0.2 * side, 'bonne calibration : le modèle retrouve à peu près ses cibles (' + quick.fit.toFixed(0) + ' px)');
+  assert.ok(bad.ok && bad.fit > 0.25 * side, 'regard immobile : le modèle ne retrouve pas ses cibles (' + bad.fit.toFixed(0) + ' px), la page doit refuser');
+});
+check('tenue : rien quand la tête se balance, un signal quand elle se déplace, tourne ou recule', () => {
+  const sim = new SimFace({ seed: 5 });
+  const collect = (n = 40) => { const fs = []; for (let i = 0; i < n; i++) fs.push(extractFeatures(sim.frame(0.5 * sim.vw, 0.5 * sim.vh), IMG_W, IMG_H).f); return fs; };
+  const ref = poseOf(collect(120));
+  const same = poseChange(ref, poseOf(collect()));
+  assert.ok(!same.moved && same.level < 0.5, 'tête en place : niveau ' + same.level.toFixed(2));
+  const cases = [['décalée de 5 cm', { ty: 5 }, 'shift', 5, 1.2], ['tournée de 9°', { yaw: 9 }, 'rot', 9, 3], ['reculée de 8 cm', { tz: 8 }, 'dist', 8 / 30, 0.08]];
+  for (const [label, off, key, want, tol] of cases) {
+    sim.offset = { tx: 0, ty: 0, tz: 0, yaw: 0, pitch: 0, roll: 0, ...off };
+    const c = poseChange(ref, poseOf(collect()));
+    assert.ok(c.moved, `${label} : doit être signalée (niveau ${c.level.toFixed(2)})`);
+    assert.ok(Math.abs(Math.abs(c[key]) - want) < tol, `${label} : mesuré ${c[key].toFixed(2)}, attendu ${want.toFixed(2)}`);
+  }
+  sim.offset = { tx: 0, ty: 1.5, tz: 0, yaw: 0, pitch: 2, roll: 0 };
+  const small = poseChange(ref, poseOf(collect()));
+  assert.ok(!small.moved, 'décalée de 1,5 cm et inclinée de 2° : pas de signal (niveau ' + small.level.toFixed(2) + ')');
+  assert.equal(poseChange(null, ref), null);
+  assert.ok(POSE_LIMITS.shift > 0 && POSE_LIMITS.rot > 0 && POSE_LIMITS.dist > 0);
 });
 
 console.log('\n== Chaîne complète sur visage simulé ==');

@@ -152,8 +152,8 @@ body.tete-en-bas{--haut:env(safe-area-inset-bottom,0px);--bas:env(safe-area-inse
 #carte strong{font-size:1.1rem}
 #stats{margin:.25rem 0 0;font-variant-numeric:tabular-nums;line-height:1.45}
 #stats div+div{color:var(--gris)}
-#carte .titre{display:flex;align-items:center;justify-content:center;gap:.7rem}
-#btnMesures{appearance:none;border:1px solid var(--filet);border-radius:999px;background:transparent;font-size:.8rem;padding:.3rem .8rem}
+#carte .titre{display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:.4rem .6rem}
+#btnMesures,#btnFull{appearance:none;border:1px solid var(--filet);border-radius:999px;background:transparent;font-size:.8rem;padding:.3rem .8rem;white-space:nowrap}
 #banner{position:absolute;left:.8rem;right:.8rem;bottom:calc(5.2rem + var(--bas));background:var(--encre);color:var(--papier);
   border-radius:14px;padding:.8rem 1rem;display:flex;gap:.8rem;align-items:center;justify-content:space-between;font-size:.92rem}
 #banner button{appearance:none;border:0;border-radius:999px;background:var(--papier);color:var(--encre);padding:.5rem .9rem;font-weight:600;white-space:nowrap}
@@ -177,12 +177,12 @@ body.tete-en-bas{--haut:env(safe-area-inset-bottom,0px);--bas:env(safe-area-inse
       <small id="zonesSub">Regarde une case pour l'allumer.</small>
     </div>
     <div id="carte" hidden>
-      <div class="titre"><strong>Carte de précision</strong><button id="btnMesures">Mesures…</button></div>
+      <div class="titre"><strong>Carte de précision</strong><button id="btnMesures">Mesures…</button><button id="btnFull">Remesurer · 25 s</button></div>
       <small>Chaque trait va d'une cible à l'endroit où le modèle l'aurait placée.</small>
       <div id="stats"></div>
     </div>
   </div>
-  <div id="banner" hidden><span id="bannerMsg"></span><button id="bannerBtn">Recalibrer</button></div>
+  <div id="banner" hidden><span id="bannerMsg"></span><button id="bannerBtn">Recalibrer · 10 s</button></div>
   <nav id="bar">
     <div class="seg" role="group" aria-label="Affichage">
       <button data-mode="point" aria-pressed="true">Point</button>
@@ -215,6 +215,6 @@ body.tete-en-bas{--haut:env(safe-area-inset-bottom,0px);--bas:env(safe-area-inse
   </div>
 </section>
 
-<script type="module" src="./app.js?v=10"></script>
+<script type="module" src="./app.js?v=11"></script>
 </body>
 </html>

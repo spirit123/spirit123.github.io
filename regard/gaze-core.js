@@ -344,6 +344,80 @@ export function calibrate(samples, { minPerTarget = 6, minTargets = 7 } = {}) {
   };
 }
 
+/** Nombre de cibles de la recalibration courte : les premières de CALIB_TARGETS, le centre puis les quatre coins. */
+export const QUICK_TARGETS = 5;
+
+/**
+ * Recalibration courte, sur le centre et les quatre coins : modèle « yeux », λ fixe.
+ * Mesuré sur trois séances réelles (caméra en bas) : au milieu de l'écran, ces 5 cibles donnent la même précision
+ * que 9 ou 13 (≈ 50 px), à condition de ne pas laisser la validation croisée choisir λ : avec si peu de cibles,
+ * elle n'a que des coins à mettre de côté et choisit mal (λ = 1 double l'erreur).
+ * La précision n'est donc pas mesurée ici ; l'appelant garde celle de la dernière calibration complète.
+ * @returns { ok, reason?, quick: true, model, setName, lambda, check, fit, jitter, nTargets, nSamples }
+ *          Deux contrôles, en pixels, pour repérer une calibration ratée (c'est l'appelant qui tranche) :
+ *          check : écart au centre d'un modèle appris sur les seuls coins (regard arrivé en retard sur les points) ;
+ *          fit : écart moyen entre chaque cible et ce que le modèle en dit (regard resté immobile : le modèle
+ *          ramène tout au milieu, et les coins sont à une demi-diagonale).
+ */
+export function calibrateQuick(samples, { minPerTarget = 6, lambda = 0.1 } = {}) {
+  const groups = new Map();
+  for (const [g, rows] of groupByTarget(samples)) {
+    const kept = cleanTarget(rows);
+    if (kept.length >= minPerTarget) groups.set(g, kept);
+  }
+  // Il faut les cinq : sans un coin, le modèle devrait deviner tout un bord de l'écran.
+  if (groups.size < QUICK_TARGETS || !groups.has(0)) return { ok: false, reason: 'cibles', nTargets: groups.size };
+  const sel = FEATURE_SETS.yeux;
+  const all = [], corners = [];
+  for (const [g, rows] of groups) for (const r of rows) { all.push(r); if (g !== 0) corners.push(r); }
+  const model = fitRidge(all, sel, lambda);
+  const centre = groups.get(0), mc = fitRidge(corners, sel, lambda);
+  const pc = centre.map((r) => predict(mc, r.f));
+  const check = Math.hypot(median(pc.map((p) => p[0])) - centre[0].x, median(pc.map((p) => p[1])) - centre[0].y);
+  const spreads = [];
+  let fit = 0;
+  for (const rows of groups.values()) {
+    const ps = rows.map((r) => predict(model, r.f));
+    const cx = ps.reduce((a, p) => a + p[0], 0) / ps.length;
+    const cy = ps.reduce((a, p) => a + p[1], 0) / ps.length;
+    spreads.push(Math.sqrt(ps.reduce((a, p) => a + (p[0] - cx) ** 2 + (p[1] - cy) ** 2, 0) / ps.length));
+    fit += Math.hypot(median(ps.map((p) => p[0])) - rows[0].x, median(ps.map((p) => p[1])) - rows[0].y) / groups.size;
+  }
+  return { ok: true, quick: true, model, setName: 'yeux', lambda, check, fit, jitter: median(spreads), nTargets: groups.size, nSamples: all.length };
+}
+
+// ---------------------------------------------------------------------------
+// Tenue : la calibration vaut pour une position du visage devant la caméra.
+// ---------------------------------------------------------------------------
+// Mesuré sur des séances réelles : un visage décalé de 2 cm et tourné de 3° garde la précision (63 à 71 px contre 60) ;
+// décalé de 4 à 6 cm, l'erreur double (105 à 129 px). Pendant l'exercice « tête », elle reste proche de la normale
+// jusqu'à 3 à 5° de rotation, puis grimpe. Les seuils sont donc indicatifs, placés entre ces deux régimes.
+export const POSE_LIMITS = { rot: 5, shift: 3, dist: 0.15 };
+const EYES_CM = 6.3; // écart moyen entre les yeux d'un adulte : sert d'étalon pour convertir en centimètres
+
+/** Pose de la tête vue par la caméra : médiane, sur une liste de mesures f, du lacet, du tangage (radians), de la position et de la taille. */
+export function poseOf(fs) {
+  if (!fs || !fs.length) return null;
+  const col = (j, k) => median(fs.map((f) => f[j])) / k;
+  return { yaw: col(8, SCALE[8]), pitch: col(9, SCALE[9]), cx: col(11, SCALE[11]), cy: col(12, SCALE[12]), sc: col(13, SCALE[13]) };
+}
+
+/**
+ * Écart entre la pose de la calibration (ref) et la pose actuelle (cur).
+ * @returns { rot, shift, dist, level, moved }  rot : rotation de la tête (degrés) ; shift : déplacement du visage
+ *          devant la caméra (cm) ; dist : variation relative de la distance ; level : le plus grand des trois,
+ *          rapporté à son seuil (1 = au seuil) ; moved : level ≥ 1.
+ */
+export function poseChange(ref, cur) {
+  if (!ref || !cur || !(ref.sc > 0) || !(cur.sc > 0)) return null;
+  const deg = 180 / Math.PI;
+  const rot = Math.max(Math.abs(cur.yaw - ref.yaw), Math.abs(cur.pitch - ref.pitch)) * deg;
+  const shift = Math.hypot(cur.cx - ref.cx, cur.cy - ref.cy) / ref.sc * EYES_CM;
+  const dist = ref.sc / cur.sc - 1; // le visage paraît plus petit quand il s'éloigne
+  const level = Math.max(rot / POSE_LIMITS.rot, shift / POSE_LIMITS.shift, Math.abs(dist) / POSE_LIMITS.dist);
+  return { rot, shift, dist, level, moved: level >= 1 };
+}
+
 // ---------------------------------------------------------------------------
 // Filtre de fixation : stable tant que le regard reste posé, saut franc quand
 // il part ailleurs.

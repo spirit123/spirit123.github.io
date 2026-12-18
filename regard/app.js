@@ -2,14 +2,14 @@
 // Le calcul lui-même est dans gaze-core.js.
 
 import {
-  extractFeatures, calibrate, predict, FixationFilter, pickZone, BlinkGate,
-  CALIB_TARGETS, suggestGrid, median, distanceCm,
-} from './gaze-core.js?v=10';
+  extractFeatures, calibrate, calibrateQuick, predict, FixationFilter, pickZone, BlinkGate,
+  CALIB_TARGETS, QUICK_TARGETS, suggestGrid, median, distanceCm, poseOf, poseChange,
+} from './gaze-core.js?v=11';
 
 // Numéro de version de la page, affiché dans le coin de chaque écran. À chaque mise en ligne, ce nombre, version.json
 // et les « ?v= » des fichiers avancent ensemble (tests/core.test.mjs le vérifie) : une adresse neuve oblige le navigateur
 // à reprendre les fichiers au lieu de ressortir ceux qu'il avait gardés.
-const VERSION = 10;
+const VERSION = 11;
 
 const qs = new URLSearchParams(location.search);
 const SIM = qs.has('sim');                 // visage simulé, sans caméra (tests)
@@ -81,9 +81,11 @@ cropCtx.imageSmoothingEnabled = false;
 const G = {
   cal: null, vw: 0, vh: 0, filter: null, gaze: null, raw: null, mode: 'point',
   presets: [], preset: 0, zone: -1, zoneSince: 0, lit: new Set(), head: null, dist: 0,
+  // Tenue : pose de la tête pendant la calibration, mesures récentes, écart courant, et depuis quand il dépasse le seuil.
+  pose0: null, poseBuf: [], pose: null, moved: false, overSince: 0, underSince: 0, sized: true,
 };
 let blink = new BlinkGate();
-window.__regard = { S, C, G, SEQ, REC };
+window.__regard = { S, C, G, SEQ, REC, summary: () => buildSummary(), exportData: () => buildExport() }; // pour les tests et le dépannage
 
 function show(name) {
   S.screen = name;
@@ -121,8 +123,9 @@ function loadTracker() {
   if (trackerReady) return trackerReady;
   trackerReady = (async () => {
     if (SIM) {
-      const { SimFace } = await import('./sim.js?v=10');
+      const { SimFace } = await import('./sim.js?v=11');
       sim = new SimFace({ seed: 42, vw: innerWidth, vh: innerHeight, camY: -30 });
+      window.__regard.sim = sim; // les tests déplacent la tête simulée
       S.delegate = 'simulation';
       return;
     }
@@ -380,7 +383,8 @@ async function startSession(kind) {
   await sleep(450);       // le temps que la fenêtre prenne sa taille plein écran
   if (run !== SEQ.run) return;
   C.vw = innerWidth; C.vh = innerHeight;
-  C.pts = CALIB_TARGETS.map(([fx, fy]) => [Math.round(fx * C.vw), Math.round(fy * C.vh)]);
+  // Recalibration courte : le centre et les quatre coins, soit les premières cibles de la liste.
+  C.pts = CALIB_TARGETS.slice(0, kind === 'rapide' ? QUICK_TARGETS : CALIB_TARGETS.length).map(([fx, fy]) => [Math.round(fx * C.vw), Math.round(fy * C.vh)]);
   C.samples = []; C.idx = -1; C.lost = false;
   blink = new BlinkGate();
   recStart(kind);
@@ -491,24 +495,66 @@ function headSpread(samples) {
 }
 
 function finishCalibration() {
-  const res = calibrate(C.samples);
-  const seance = SEQ.kind === 'seance';
+  const seance = SEQ.kind === 'seance', quick = SEQ.kind === 'rapide';
+  let res = quick ? calibrateQuick(C.samples) : calibrate(C.samples);
+  // Recalibration courte : pas de cible à mettre de côté pour juger le résultat, donc deux contrôles grossiers.
+  // Le modèle appris sur les seuls coins doit retrouver à peu près le centre, et le modèle complet ses propres cibles.
+  // Sinon le regard n'a pas suivi les points (ou n'a pas bougé) : mieux vaut recommencer que montrer un point faux.
+  const side = Math.min(C.vw, C.vh);
+  if (res.ok && quick && (res.check > 0.4 * side || res.fit > 0.25 * side)) res = { ok: false, reason: 'incohérent', nTargets: res.nTargets };
   if (!res.ok) {
-    const why = `Je n'ai bien vu tes yeux que sur ${res.nTargets} points sur ${C.pts.length}.`;
+    const why = res.reason === 'incohérent' ? 'Je n\'ai pas réussi à suivre ton regard d\'un point à l\'autre.'
+      : `Je n'ai bien vu tes yeux que sur ${res.nTargets} points sur ${C.pts.length}.`;
     if (seance) { openMesures(`${why} La séance est enregistrée quand même.`); return; }
     el.dot.hidden = true; el.calibInfo.hidden = true; el.calibFail.hidden = false;
-    el.calibFailMsg.textContent = `${why} Plus de lumière sur ton visage, le téléphone un peu plus près, et on recommence.`;
+    el.calibFailMsg.textContent = res.reason === 'incohérent' ? `${why} Fixe bien chaque point jusqu'à ce qu'il parte, et on recommence.`
+      : `${why} Plus de lumière sur ton visage, le téléphone un peu plus près, et on recommence.`;
     return;
   }
+  if (quick) {
+    // Trop peu de cibles pour en mettre de côté : la précision affichée reste celle de la dernière calibration complète.
+    const prev = G.cal || {};
+    res = { ...res, cvErr: prev.cvErr, cvErrX: prev.cvErrX, cvErrY: prev.cvErrY, perTarget: prev.perTarget || [], alt: prev.alt || {} };
+  }
   G.cal = res; G.vw = C.vw; G.vh = C.vh;
-  G.head = headSpread(C.samples);
+  if (!quick) G.head = headSpread(C.samples);
+  // Tenue de référence : c'est pour cette position du visage devant la caméra que le repère vaut.
+  G.pose0 = poseOf(C.samples.map((q) => q.f)); G.poseBuf = []; G.pose = null; G.moved = false; G.overSince = 0; G.underSince = 0; G.sized = true;
   G.dist = median(C.samples.map((q) => q.dist));
   G.filter = new FixationFilter({ radius: clamp(2.5 * res.jitter, 36, 0.22 * Math.min(C.vw, C.vh)) });
   G.gaze = null; G.raw = null;
+  const keep = quick && G.presets.length ? G.preset : -1; // après une recalibration courte, on garde la grille choisie
   setupGrid();
+  if (keep >= 0) setPreset(keep);
   renderResult();
-  setMode(seance ? 'carte' : 'point');
+  setMode(seance ? 'carte' : quick ? G.mode : 'point');
   if (seance) openMesures(''); else show('live');
+  updateBanner();
+}
+
+/** Compare, en direct, la pose de la tête à celle de la calibration : au-delà des seuils, le repère ne vaut plus. */
+function watchPose(m, now) {
+  if (!G.pose0 || !m) return;
+  G.poseBuf.push([now, m.f]);
+  while (G.poseBuf.length && now - G.poseBuf[0][0] > 1200) G.poseBuf.shift();
+  if (G.poseBuf.length < 8) return;
+  const c = poseChange(G.pose0, poseOf(G.poseBuf.map((r) => r[1])));
+  if (!c) return;
+  G.pose = c;
+  if (G.mode === 'carte' && now - (G.statsAt || 0) > 1000) { G.statsAt = now; renderStats(); } // la carte affiche la tenue en direct
+  // On signale après 1,5 s au-delà du seuil ; on lève le signal après 1 s revenu nettement en dessous.
+  if (c.level >= 1) {
+    G.underSince = 0;
+    if (!G.overSince) G.overSince = now;
+    if (!G.moved && now - G.overSince > 1500) { G.moved = true; updateBanner(); }
+  } else {
+    G.overSince = 0;
+    if (c.level >= 0.8) G.underSince = 0;
+    else {
+      if (!G.underSince) G.underSince = now;
+      if (G.moved && now - G.underSince > 1000) { G.moved = false; updateBanner(); }
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -624,7 +670,7 @@ function buildExport() {
     timings: T, targets: C.pts,
     pursuit: { t0_ms: Math.round(P.t0 - REC.t0), ...{ lead: P.lead, dur: P.dur, cx: P.cx, cy: P.cy, ax: P.ax, ay: P.ay }, formula: 'x = cx + ax*sin(3wt), y = cy + ay*sin(2wt), w = 2*pi/dur' },
     wiggle: { t0_ms: Math.round(WG.t0 - REC.t0), dur: WG.dur },
-    calibration: c ? { set: c.setName, lambda: c.lambda, cvErrPx: c.cvErr, cvErrXPx: c.cvErrX, cvErrYPx: c.cvErrY, jitterPx: c.jitter, alt: c.alt, perTarget: c.perTarget, nSamples: c.nSamples, nTargets: c.nTargets, head: G.head } : null,
+    calibration: c ? { set: c.setName, lambda: c.lambda, cvErrPx: c.cvErr, cvErrXPx: c.cvErrX, cvErrYPx: c.cvErrY, jitterPx: c.jitter, alt: c.alt, perTarget: c.perTarget, nSamples: c.nSamples, nTargets: c.nTargets, head: G.head , quick: !!c.quick, checkPx: c.check ?? null, fitPx: c.fit ?? null, pose: G.pose0 } : null,
     columns: REC_COLUMNS, landmarkIndex: REC_LM, blendshapeNames: REC_BS,
     frames: REC.frames,
   };
@@ -641,14 +687,15 @@ function buildSummary() {
     `écran ${C.vw}×${C.vh} px CSS · dpr ${window.devicePixelRatio} · caméra ${S.frameW}×${S.frameH} · ${Math.round(S.fps)} img/s · ${S.delegate}${sens}`,
     `images : points ${n[0]} · poursuite ${n[1]} · tête ${n[2]}`,
   ];
-  if (c) out.push(`validation croisée : yeux ${px(c.alt.yeux)} · yeux+tête ${px(c.alt['yeux+tête'])} → « ${c.setName} », λ ${c.lambda} · largeur ${px(c.cvErrX)} · hauteur ${px(c.cvErrY)} · tremblement ${px(c.jitter)} · distance ≈ ${Math.round(G.dist)} cm`);
+  if (c && c.quick) out.push(`recalibration courte sur ${c.nTargets} points · λ ${c.lambda} · contrôle au centre ${px(c.check)} · tremblement ${px(c.jitter)} · distance ≈ ${Math.round(G.dist)} cm · précision non mesurée${c.cvErr ? ` (dernière calibration complète : ${px(c.cvErr)})` : ''}`);
+  else if (c) out.push(`validation croisée : yeux ${px(c.alt.yeux)} · yeux+tête ${px(c.alt['yeux+tête'])} → « ${c.setName} », λ ${c.lambda} · largeur ${px(c.cvErrX)} · hauteur ${px(c.cvErrY)} · tremblement ${px(c.jitter)} · distance ≈ ${Math.round(G.dist)} cm`);
   const h = G.head;
   if (h) out.push(`tête, médianes par cible : lacet ${rg(h.yaw)}° · tangage ${rg(h.pitch)}° · roulis ${rg(h.roll)}° · cx ${rg(h.cx, 3)} · cy ${rg(h.cy, 3)} · taille ${rg(h.sc, 3)}`);
   out.push('cible x y | écart hors apprentissage dx dy | médianes des 14 mesures ×1000');
   const by = new Map();
   for (const s of C.samples) { if (!by.has(s.g)) by.set(s.g, []); by.get(s.g).push(s.f); }
   for (const [g, rows] of [...by.entries()].sort((a, b) => a[0] - b[0])) {
-    const t = c && c.perTarget.find((q) => q.g === g);
+    const t = c && !c.quick && c.perTarget.find((q) => q.g === g); // après une recalibration courte, les écarts gardés datent d'avant
     const med = Array.from({ length: 14 }, (_, j) => Math.round(median(rows.map((f) => f[j])) * 1000));
     out.push(`${g} ${C.pts[g][0]} ${C.pts[g][1]} | ${t ? `${Math.round(t.px - t.x)} ${Math.round(t.py - t.y)}` : '- -'} | ${med.join(' ')}`);
   }
@@ -732,6 +779,7 @@ function openMesures(note) {
 // En direct
 // ---------------------------------------------------------------------------
 function liveStep(m, now) {
+  if (G.cal) watchPose(m, now);
   if (!G.cal || !m || !S.eyesOpen) return; // clignement ou visage perdu : le point reste où il était
   const p = predict(G.cal.model, m.f);
   G.raw = p;
@@ -789,7 +837,7 @@ function renderResult() {
   el.errMain.textContent = `Précision estimée ≈ ${fr(c.cvErr * CM_PER_PX)} cm`;
   let sub = `≈ ${fr(c.cvErrX * CM_PER_PX)} cm en largeur · ${fr(c.cvErrY * CM_PER_PX)} cm en hauteur`;
   if (G.dist) sub += ` · à environ ${Math.round(G.dist)} cm`;
-  sub += '. Le halo rouge montre cette marge.';
+  sub += c.quick ? '. Recalibré sur 5 points : cette marge est celle de la dernière calibration complète.' : '. Le halo rouge montre cette marge.';
   el.errSub.textContent = sub;
 }
 
@@ -802,6 +850,11 @@ function renderStats() {
   if (G.head) {
     const half = (r) => fr((r[1] - r[0]) / 2);
     lines.push(`tête : lacet ±${half(G.head.yaw)}° · tangage ±${half(G.head.pitch)}° · modèle avec tête ≈ ${fr(c.alt['yeux+tête'] * CM_PER_PX)} cm`);
+  }
+  if (c.quick) lines.push('Recalibré depuis sur 5 points : carte et précision de la dernière calibration complète.');
+  if (G.pose) {
+    const pct = Math.round(G.pose.dist * 100);
+    lines.push(`tenue depuis la calibration : tête tournée de ${fr(G.pose.rot)}° · déplacée de ${fr(G.pose.shift)} cm · distance ${pct > 0 ? '+' : pct < 0 ? '−' : ''}${Math.abs(pct)} %`);
   }
   el.stats.replaceChildren(...lines.map((t) => {
     const d = document.createElement('div'); d.textContent = t; return d;
@@ -826,7 +879,7 @@ function drawLive(now) {
 
   if (G.gaze && G.mode !== 'carte') {
     const [x, y] = G.gaze;
-    ctx.globalAlpha = lost ? 0.35 : 1;
+    ctx.globalAlpha = lost || G.moved ? 0.35 : 1;
     if (G.mode === 'point') {
       // Halo d'incertitude : une ellipse, car la largeur est mieux connue que la hauteur.
       const rx = clamp(1.5 * G.cal.cvErrX, 14, 0.3 * w), ry = clamp(1.5 * G.cal.cvErrY, 14, 0.3 * h);
@@ -884,10 +937,17 @@ function drawCarte(ctx) {
 }
 
 // ---------------------------------------------------------------------------
-// Changement de taille d'écran : le repère appris ne vaut que pour la fenêtre calibrée
+// Le repère appris ne vaut que pour la fenêtre calibrée, et pour la tenue de la calibration
 // ---------------------------------------------------------------------------
 function showBanner(msg) { el.bannerMsg.textContent = msg; el.banner.hidden = false; }
 function hideBanner() { el.banner.hidden = true; }
+/** Un seul bandeau, deux raisons : l'écran a changé de taille, ou la personne a changé de position (voir watchPose). */
+function updateBanner() {
+  if (!G.cal) { hideBanner(); return; }
+  if (!G.sized) showBanner('L\'écran a changé de taille : le repère n\'est plus bon.');
+  else if (G.moved) showBanner('Tu as changé de position : le point n\'est plus fiable. Reprends ta place, ou recalibre.');
+  else hideBanner();
+}
 
 let resizeTimer = 0;
 addEventListener('resize', () => {
@@ -895,10 +955,7 @@ addEventListener('resize', () => {
   resizeTimer = setTimeout(() => {
     const changed = (vw, vh) => Math.abs(innerWidth - vw) > 0.03 * vw || Math.abs(innerHeight - vh) > 0.03 * vh;
     if (S.screen === 'calib' && SEQ.stage !== 'idle' && SEQ.stage !== 'card' && changed(C.vw, C.vh)) startSession(SEQ.kind);
-    else if (S.screen === 'live' && G.cal) {
-      if (changed(G.vw, G.vh)) showBanner('L\'écran a changé de taille : le repère n\'est plus bon.');
-      else hideBanner();
-    }
+    else if (S.screen === 'live' && G.cal) { G.sized = !changed(G.vw, G.vh); updateBanner(); }
   }, 300);
 });
 
@@ -1058,9 +1115,11 @@ function applyTilt() {
 addEventListener('deviceorientation', onTilt);
 el.btnCalib.addEventListener('click', () => startSession('calib'));
 el.btnSeance.addEventListener('click', () => startSession('seance'));
-el.btnRetry.addEventListener('click', () => startSession('calib'));
-el.btnRecal.addEventListener('click', () => startSession('calib'));
-el.bannerBtn.addEventListener('click', () => startSession('calib'));
+el.btnRetry.addEventListener('click', () => startSession(SEQ.kind === 'rapide' && G.cal ? 'rapide' : 'calib'));
+// En direct, recalibrer veut dire « j'ai bougé » : cinq points suffisent. La mesure complète reste dans la carte de précision.
+el.btnRecal.addEventListener('click', () => startSession(G.cal ? 'rapide' : 'calib'));
+el.bannerBtn.addEventListener('click', () => startSession(G.cal ? 'rapide' : 'calib'));
+$('btnFull').addEventListener('click', () => startSession('calib'));
 el.btnBack.addEventListener('click', () => show('preview'));
 
 // Mesures : fichier complet ou résumé à coller

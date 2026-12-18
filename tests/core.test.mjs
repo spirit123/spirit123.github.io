@@ -1,5 +1,6 @@
 // Tests du calcul sur un visage simulé. Lancer : node tests/core.test.mjs
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   LM, extractFeatures, calibrate, predict, fitRidge, FixationFilter, pickZone, BlinkGate,
   CALIB_TARGETS, suggestGrid, median, distanceCm,
@@ -188,6 +189,21 @@ for (const sc of scenarios) {
     console.log(`       ${label.padEnd(26)} -> ${cm(e.mean, sim)}`);
   }
 }
+
+console.log('\nVersion de la page');
+check('le numéro de version est le même partout (page, programme, simulateur, version.json)', () => {
+  const dir = new URL('../regard/', import.meta.url);
+  const read = (f) => readFileSync(new URL(f, dir), 'utf8');
+  const version = JSON.parse(read('version.json')).version;
+  assert.ok(Number.isInteger(version) && version > 0, 'version.json doit contenir un entier');
+  assert.match(read('app.js'), new RegExp(`const VERSION = ${version};`), 'app.js : const VERSION');
+  const stamps = { 'index.html': 1, 'app.js': 2, 'sim.js': 1 };
+  for (const [f, n] of Object.entries(stamps)) {
+    const found = [...read(f).matchAll(/\.js\?v=(\d+)/g)].map((m) => Number(m[1]));
+    assert.equal(found.length, n, `${f} : ${n} adresse(s) de fichier numérotée(s) attendue(s), ${found.length} trouvée(s)`);
+    assert.ok(found.every((v) => v === version), `${f} : adresses en ?v=${found.join(', ')} au lieu de ${version}`);
+  }
+});
 
 console.log(failures ? `\n${failures} test(s) en échec` : '\nTous les tests passent');
 process.exit(failures ? 1 : 0);

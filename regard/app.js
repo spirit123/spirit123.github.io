@@ -4,7 +4,12 @@
 import {
   extractFeatures, calibrate, predict, FixationFilter, pickZone, BlinkGate,
   CALIB_TARGETS, suggestGrid, median, distanceCm,
-} from './gaze-core.js';
+} from './gaze-core.js?v=9';
+
+// Numéro de version de la page, affiché dans le coin de chaque écran. À chaque mise en ligne, ce nombre, version.json
+// et les « ?v= » des fichiers avancent ensemble (tests/core.test.mjs le vérifie) : une adresse neuve oblige le navigateur
+// à reprendre les fichiers au lieu de ressortir ceux qu'il avait gardés.
+const VERSION = 9;
 
 const qs = new URLSearchParams(location.search);
 const SIM = qs.has('sim');                 // visage simulé, sans caméra (tests)
@@ -111,7 +116,7 @@ function loadTracker() {
   if (trackerReady) return trackerReady;
   trackerReady = (async () => {
     if (SIM) {
-      const { SimFace } = await import('./sim.js');
+      const { SimFace } = await import('./sim.js?v=9');
       sim = new SimFace({ seed: 42, vw: innerWidth, vh: innerHeight, camY: -30 });
       S.delegate = 'simulation';
       return;
@@ -593,7 +598,7 @@ function buildExport() {
   return {
     format: 'regard-mesures', version: 3, date: REC.startedAt, kind: REC.kind,
     meta: {
-      userAgent: navigator.userAgent, vw: C.vw, vh: C.vh, dpr: window.devicePixelRatio,
+      pageVersion: VERSION, userAgent: navigator.userAgent, vw: C.vw, vh: C.vh, dpr: window.devicePixelRatio,
       screen: [screen.width, screen.height], orientation: (screen.orientation && screen.orientation.type) || '',
       frame: [S.frameW, S.frameH], fps: Math.round(S.fps * 10) / 10, delegate: S.delegate,
       camera: { label: track ? track.label : '', width: set.width, height: set.height, frameRate: set.frameRate, facingMode: set.facingMode },
@@ -619,7 +624,7 @@ function buildSummary() {
   const c = G.cal, px = (v) => `${Math.round(v)} px`, rg = (r, d = 1) => `${r[0].toFixed(d)}…${r[1].toFixed(d)}`;
   const n = recCounts();
   const out = [
-    'Regard · résumé des mesures · v2',
+    `Regard · résumé des mesures · v2 · page v${VERSION}`,
     `écran ${C.vw}×${C.vh} px CSS · dpr ${window.devicePixelRatio} · caméra ${S.frameW}×${S.frameH} · ${Math.round(S.fps)} img/s · ${S.delegate}${REC.flip ? ' · téléphone tête en bas (caméra en bas)' : ''}`,
     `images : points ${n[0]} · poursuite ${n[1]} · tête ${n[2]}`,
   ];
@@ -892,8 +897,44 @@ async function keepAwake() {
 }
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && S.screen !== 'home') keepAwake();
+  if (document.visibilityState === 'visible') checkVersion();
 });
 addEventListener('pagehide', stopCamera);
+
+// ---------------------------------------------------------------------------
+// Version : la page affiche la sienne et se recharge quand une plus récente est en ligne
+// ---------------------------------------------------------------------------
+// Un onglet resté ouvert, ou rouvert par le navigateur depuis sa réserve, fait tourner l'ancienne page sans le dire.
+function showVersion(newer = 0) {
+  const text = newer ? `v${VERSION} · v${newer} en ligne : recharge la page` : `v${VERSION}`;
+  for (const s of document.querySelectorAll('.screen')) { s.dataset.ver = text; s.classList.toggle('perimee', !!newer); }
+}
+let versionBusy = false;
+async function checkVersion() {
+  if (versionBusy) return;
+  versionBusy = true;
+  try {
+    const r = await fetch(`./version.json?t=${Date.now()}`, { cache: 'no-store' });
+    const v = r.ok ? Number((await r.json()).version) : 0;
+    if (v > VERSION) {
+      showVersion(v);
+      // Jamais pendant une calibration, une séance ou un résultat : on ne fait rien perdre.
+      if (S.screen === 'home' || S.screen === 'preview') {
+        let tried = '';
+        try { tried = sessionStorage.getItem('regard-maj') || ''; sessionStorage.setItem('regard-maj', String(v)); } catch { tried = String(v); }
+        // Une seule tentative par version : si elle n'a pas suffi, le coin de l'écran le dit et on n'insiste pas.
+        if (tried !== String(v)) {
+          const u = new URL(location.href);
+          u.searchParams.set('v', String(v));
+          location.replace(u.href);
+        }
+      }
+    }
+  } catch { /* hors ligne, ou fichier absent : on continue avec la version chargée */ }
+  versionBusy = false;
+}
+showVersion();
+checkVersion();
 
 // ---------------------------------------------------------------------------
 // Boutons
@@ -905,6 +946,7 @@ function homeMsg(text, isErr = false) {
 
 el.btnStart.addEventListener('click', async () => {
   el.btnStart.disabled = true;
+  checkVersion();
   try {
     if (!SIM) {
       if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {

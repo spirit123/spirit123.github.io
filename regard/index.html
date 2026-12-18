@@ -54,6 +54,9 @@ body.tete-en-bas{--haut:env(safe-area-inset-bottom,0px);--bas:env(safe-area-inse
 .consignes li{display:flex;gap:.9rem;align-items:baseline;padding:.8rem 0;border-bottom:1px solid var(--filet)}
 .consignes b{font:600 .8rem/1 var(--sans);letter-spacing:.08em;color:var(--regard);min-width:1.2rem}
 .fine{color:var(--gris);font-size:.85rem;margin:1.1rem 0 0;text-align:center}
+/* Numéro de version dans le coin de chaque écran (pas pendant la calibration) : on voit d'un coup d'œil laquelle tourne. */
+.screen:not(#calib)::after{content:attr(data-ver);position:absolute;top:calc(var(--haut) + .3rem);right:.6rem;font:600 .7rem/1 var(--sans);letter-spacing:.03em;color:var(--gris);pointer-events:none}
+.screen.perimee:not(#calib)::after{color:var(--regard);font-size:.8rem}
 </style>
 <main id="home" class="screen">
   <div class="col">
@@ -211,6 +214,6 @@ body.tete-en-bas{--haut:env(safe-area-inset-bottom,0px);--bas:env(safe-area-inse
   </div>
 </section>
 
-<script type="module" src="./app.js"></script>
+<script type="module" src="./app.js?v=9"></script>
 </body>
 </html>

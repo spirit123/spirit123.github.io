@@ -4,12 +4,12 @@
 import {
   extractFeatures, calibrate, calibrateQuick, predict, FixationFilter, pickZone, BlinkGate,
   CALIB_TARGETS, QUICK_TARGETS, suggestGrid, median, distanceCm, poseOf, poseChange, blendModel,
-} from './gaze-core.js?v=12';
+} from './gaze-core.js?v=13';
 
 // Numéro de version de la page, affiché dans le coin de chaque écran. À chaque mise en ligne, ce nombre, version.json
 // et les « ?v= » des fichiers avancent ensemble (tests/core.test.mjs le vérifie) : une adresse neuve oblige le navigateur
 // à reprendre les fichiers au lieu de ressortir ceux qu'il avait gardés.
-const VERSION = 12;
+const VERSION = 13;
 
 const qs = new URLSearchParams(location.search);
 const SIM = qs.has('sim');                 // visage simulé, sans caméra (tests)
@@ -61,7 +61,7 @@ const S = {
   flipBy: '',  // qui l'a décidé en dernier : 'capteur' (inclinaison du téléphone) ou 'lien' (la personne)
 };
 // Capteur d'inclinaison du téléphone (voir onTilt) : dernières valeurs, sens retenu, et choix manuel de la personne.
-const TILT = { beta: null, gamma: null, events: 0, cand: null, timer: 0, down: null, manual: false };
+const TILT = { beta: null, gamma: null, events: 0, cand: null, timer: 0, down: null, side: '', manual: false };
 let flipBusy = false;
 // Calibration en cours
 const C = { active: false, idx: -1, phase: '', t0: 0, tc: 0, n: 0, ring: false, lost: false, samples: [], pts: [], vw: 0, vh: 0 };
@@ -125,7 +125,7 @@ function loadTracker() {
   if (trackerReady) return trackerReady;
   trackerReady = (async () => {
     if (SIM) {
-      const { SimFace } = await import('./sim.js?v=12');
+      const { SimFace } = await import('./sim.js?v=13');
       sim = new SimFace({ seed: 42, vw: innerWidth, vh: innerHeight, camY: -30 });
       window.__regard.sim = sim; // les tests déplacent la tête simulée
       S.delegate = 'simulation';
@@ -524,7 +524,7 @@ function finishCalibration() {
   G.pose0 = poseOf(C.samples.map((q) => q.f)); G.poseBuf = []; G.pose = null; G.moved = false; G.overSince = 0; G.underSince = 0; G.sized = true;
   // Mémoire des tenues : chaque calibration est gardée avec sa tenue. Elle repart de zéro si l'écran ou le sens
   // du téléphone a changé, car les anciennes ne parlent plus du même repère.
-  const key = `${C.vw}x${C.vh}:${S.flip ? 'bas' : 'haut'}`;
+  const key = `${C.vw}x${C.vh}:${cameraSide()}`;
   if (G.memKey !== key) { G.mem = []; G.memKey = key; }
   G.mem.push({ stats: res.stats, lambda: res.lambdaYeux, pose: G.pose0, kind: SEQ.kind, nTargets: res.nTargets, at: Date.now() });
   if (G.mem.length > 8) G.mem.shift();
@@ -600,7 +600,7 @@ const EYES_FILE = `yeux-${CROP.w}x${CROP.h}-gris.bin`;
 
 function recStart(kind) {
   REC.kind = kind; REC.t0 = performance.now(); REC.startedAt = new Date().toISOString();
-  REC.frames = []; REC.bsIdx = null; REC.flip = S.flip;
+  REC.frames = []; REC.bsIdx = null; REC.flip = S.flip; REC.side = cameraSide(); REC.angle = screenAngle();
   // Ce que disait le capteur d'inclinaison au départ : permet de vérifier après coup le sens dans lequel le téléphone était tenu.
   REC.tilt = { by: S.flip ? S.flipBy : '', events: TILT.events, beta: TILT.beta === null ? null : Math.round(TILT.beta), gamma: TILT.gamma === null ? null : Math.round(TILT.gamma), down: TILT.down, manual: TILT.manual };
   REC.withEyes = kind === 'seance' && el.optYeux.checked && !SIM;
@@ -679,7 +679,7 @@ function buildExport() {
       cameras: cams.map((d) => d.label), cameraIndex: camIndex, cmPerPxAssumed: CM_PER_PX, distanceCm: Math.round(G.dist * 10) / 10,
       // Téléphone tenu tête en bas : l'image est analysée après un demi-tour (les repères restent dans l'image d'origine)
       // et la page est affichée après un demi-tour : x et y sont ceux de la personne, la caméra est du côté des grands y.
-      flipped: REC.flip, pageRotated: REC.flip, cameraSide: REC.flip ? 'bas' : 'haut',
+      flipped: REC.flip, pageRotated: REC.flip, cameraSide: REC.side || (REC.flip ? 'bas' : 'haut'), screenAngle: REC.angle || 0,
       // Capteur d'inclinaison au début de l'enregistrement : by = qui a retourné la page ('capteur', 'lien' ou ''),
       // beta/gamma en degrés (beta < 0 : haut du téléphone vers le bas), down = tête en bas d'après le capteur.
       tilt: REC.tilt || null,
@@ -703,6 +703,7 @@ function buildSummary() {
   const n = recCounts();
   const t = REC.tilt || {};
   const sens = REC.flip ? ` · téléphone tête en bas (caméra en bas, ${t.by === 'capteur' ? 'détecté' : 'choisi'})`
+    : REC.angle && REC.angle !== 180 ? ` · téléphone sur le côté (caméra à ${REC.side})`
     : t.down ? ' · ATTENTION : téléphone tête en bas d\'après le capteur, page non retournée' : '';
   const out = [
     `Regard · résumé des mesures · v2 · page v${VERSION}`,
@@ -1002,7 +1003,7 @@ addEventListener('pagehide', stopCamera);
 // d'écran, on sait tout de suite quelle version tourne et si le téléphone donne son sens.
 let newerVersion = 0;
 function showVersion() {
-  const sens = TILT.down === null ? '' : TILT.down ? ' · tête en bas' : ' · à l\'endroit';
+  const sens = TILT.side ? ` · sur le côté, caméra à ${TILT.side}` : TILT.down === null ? '' : TILT.down ? ' · tête en bas' : ' · à l\'endroit';
   const text = newerVersion ? `v${VERSION} · v${newerVersion} en ligne : recharge la page` : `v${VERSION}${sens}`;
   for (const s of document.querySelectorAll('.screen')) { s.dataset.ver = text; s.classList.toggle('perimee', !!newerVersion); }
 }
@@ -1104,6 +1105,7 @@ async function setFlip(on, by) {
   }
   b.disabled = false;
   flipBusy = false;
+  b.hidden = screenAngle() !== 0 && !on;
 }
 // Le lien : choix de la personne. Il prend le pas sur le capteur jusqu'au prochain chargement de la page.
 $('btnFlip').addEventListener('click', () => { TILT.manual = true; setFlip(!S.flip, 'lien'); });
@@ -1118,6 +1120,10 @@ function onTilt(e) {
   const uy = Math.sin(b), ux = -Math.cos(b) * Math.sin(g);
   // On ne tranche que téléphone redressé d'au moins 20° et tenu en hauteur (pas couché sur le côté) ; à plat, on ne change rien.
   const down = Math.abs(uy) > 0.34 && Math.abs(uy) > Math.abs(ux) ? uy < 0 : null;
+  // Tenu sur le côté : si le haut physique est vers la gauche du téléphone, son bord droit est en bas, donc son bord
+  // du haut (celui de la caméra) est passé à la droite de la personne.
+  const side = Math.abs(ux) > 0.34 && Math.abs(ux) > Math.abs(uy) ? (ux < 0 ? 'droite' : 'gauche') : '';
+  if (side !== TILT.side) { TILT.side = side; showVersion(); }
   if (down === TILT.cand) return;
   TILT.cand = down;
   clearTimeout(TILT.timer);
@@ -1126,16 +1132,37 @@ function onTilt(e) {
   // un téléphone parfaitement immobile n'envoie plus d'événements.
   TILT.timer = setTimeout(() => { TILT.down = down; showVersion(); applyTilt(); }, 700);
 }
+/** Angle dont le système a tourné l'écran par rapport au sens naturel du téléphone (0 : il ne l'a pas tourné). */
+function screenAngle() { return (screen.orientation && screen.orientation.angle) || 0; }
 function applyTilt() {
-  if (TILT.down === null || TILT.manual) return;
-  if (S.screen !== 'home' && S.screen !== 'preview') return; // jamais pendant une calibration, une séance ou un résultat
+  // Le lien « tête en bas » n'a de sens que si le système n'a pas tourné l'écran lui-même.
+  $('btnFlip').hidden = screenAngle() !== 0 && !S.flip;
+  if (TILT.manual) return;
+  let want;
+  if (screenAngle() !== 0) {
+    // Le système a lui-même tourné la page (paysage, ou demi-tour sur une tablette) : l'image de la caméra arrive
+    // déjà dans le bon sens. Il ne faut surtout pas la retourner, même en plein résultat.
+    if (!S.flip) return;
+    want = false;
+  } else {
+    if (TILT.down === null) return;
+    if (S.screen !== 'home' && S.screen !== 'preview') return; // jamais pendant une calibration, une séance ou un résultat
+    want = TILT.down;
+  }
   if (flipBusy) { setTimeout(applyTilt, 300); return; }
-  // Si le système a déjà tourné la page d'un demi-tour, l'image arrive à l'endroit : rien à faire.
-  const angle = (screen.orientation && screen.orientation.angle) || 0;
-  const want = TILT.down && angle !== 180;
   if (want !== S.flip) setFlip(want, 'capteur');
 }
 addEventListener('deviceorientation', onTilt);
+if (screen.orientation && screen.orientation.addEventListener) screen.orientation.addEventListener('change', applyTilt);
+addEventListener('resize', applyTilt);
+/** De quel côté de l'écran se trouve la caméra, vue par la personne (le bord du haut du téléphone). */
+function cameraSide() {
+  const angle = screenAngle();
+  if (angle === 0) return S.flip ? 'bas' : 'haut';
+  if (angle === 180) return 'bas';
+  // En paysage, le capteur dit où est passé le haut du téléphone ; à défaut, la convention habituelle des téléphones.
+  return TILT.side || (angle === 90 ? 'gauche' : 'droite');
+}
 el.btnCalib.addEventListener('click', () => startSession('calib'));
 el.btnSeance.addEventListener('click', () => startSession('seance'));
 el.btnRetry.addEventListener('click', () => startSession(SEQ.kind === 'rapide' && G.cal ? 'rapide' : 'calib'));

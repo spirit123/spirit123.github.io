@@ -3,13 +3,13 @@
 
 import {
   extractFeatures, calibrate, calibrateQuick, predict, FixationFilter, pickZone, BlinkGate,
-  CALIB_TARGETS, QUICK_TARGETS, suggestGrid, median, distanceCm, poseOf, poseChange,
-} from './gaze-core.js?v=11';
+  CALIB_TARGETS, QUICK_TARGETS, suggestGrid, median, distanceCm, poseOf, poseChange, blendModel,
+} from './gaze-core.js?v=12';
 
 // Numéro de version de la page, affiché dans le coin de chaque écran. À chaque mise en ligne, ce nombre, version.json
 // et les « ?v= » des fichiers avancent ensemble (tests/core.test.mjs le vérifie) : une adresse neuve oblige le navigateur
 // à reprendre les fichiers au lieu de ressortir ceux qu'il avait gardés.
-const VERSION = 11;
+const VERSION = 12;
 
 const qs = new URLSearchParams(location.search);
 const SIM = qs.has('sim');                 // visage simulé, sans caméra (tests)
@@ -83,6 +83,8 @@ const G = {
   presets: [], preset: 0, zone: -1, zoneSince: 0, lit: new Set(), head: null, dist: 0,
   // Tenue : pose de la tête pendant la calibration, mesures récentes, écart courant, et depuis quand il dépasse le seuil.
   pose0: null, poseBuf: [], pose: null, moved: false, overSince: 0, underSince: 0, sized: true,
+  // Mémoire des tenues : une entrée par calibration gardée, et le modèle du moment qui les mélange (voir blendModel).
+  mem: [], memKey: '', model: null, blendAt: 0,
 };
 let blink = new BlinkGate();
 window.__regard = { S, C, G, SEQ, REC, summary: () => buildSummary(), exportData: () => buildExport() }; // pour les tests et le dépannage
@@ -123,7 +125,7 @@ function loadTracker() {
   if (trackerReady) return trackerReady;
   trackerReady = (async () => {
     if (SIM) {
-      const { SimFace } = await import('./sim.js?v=11');
+      const { SimFace } = await import('./sim.js?v=12');
       sim = new SimFace({ seed: 42, vw: innerWidth, vh: innerHeight, camY: -30 });
       window.__regard.sim = sim; // les tests déplacent la tête simulée
       S.delegate = 'simulation';
@@ -520,6 +522,13 @@ function finishCalibration() {
   if (!quick) G.head = headSpread(C.samples);
   // Tenue de référence : c'est pour cette position du visage devant la caméra que le repère vaut.
   G.pose0 = poseOf(C.samples.map((q) => q.f)); G.poseBuf = []; G.pose = null; G.moved = false; G.overSince = 0; G.underSince = 0; G.sized = true;
+  // Mémoire des tenues : chaque calibration est gardée avec sa tenue. Elle repart de zéro si l'écran ou le sens
+  // du téléphone a changé, car les anciennes ne parlent plus du même repère.
+  const key = `${C.vw}x${C.vh}:${S.flip ? 'bas' : 'haut'}`;
+  if (G.memKey !== key) { G.mem = []; G.memKey = key; }
+  G.mem.push({ stats: res.stats, lambda: res.lambdaYeux, pose: G.pose0, kind: SEQ.kind, nTargets: res.nTargets, at: Date.now() });
+  if (G.mem.length > 8) G.mem.shift();
+  G.model = null; G.blendAt = 0;
   G.dist = median(C.samples.map((q) => q.dist));
   G.filter = new FixationFilter({ radius: clamp(2.5 * res.jitter, 36, 0.22 * Math.min(C.vw, C.vh)) });
   G.gaze = null; G.raw = null;
@@ -532,15 +541,27 @@ function finishCalibration() {
   updateBanner();
 }
 
-/** Compare, en direct, la pose de la tête à celle de la calibration : au-delà des seuils, le repère ne vaut plus. */
+/**
+ * Compare, en direct, la pose de la tête aux tenues apprises. Avec plusieurs calibrations en mémoire, le modèle du
+ * moment les mélange selon leur ressemblance avec la tenue actuelle ; loin de toutes, le repère ne vaut plus.
+ */
 function watchPose(m, now) {
   if (!G.pose0 || !m) return;
   G.poseBuf.push([now, m.f]);
   while (G.poseBuf.length && now - G.poseBuf[0][0] > 1200) G.poseBuf.shift();
   if (G.poseBuf.length < 8) return;
-  const c = poseChange(G.pose0, poseOf(G.poseBuf.map((r) => r[1])));
+  const cur = poseOf(G.poseBuf.map((r) => r[1]));
+  // Écart à la tenue apprise la plus proche.
+  let c = null;
+  for (const e of G.mem) { const k = poseChange(e.pose, cur); if (k && (!c || k.level < c.level)) c = k; }
+  if (!c) c = poseChange(G.pose0, cur);
   if (!c) return;
   G.pose = c;
+  // Avec une seule calibration, son modèle sert tel quel. À partir de deux, on refait le mélange trois fois par seconde.
+  if (G.mem.length > 1 && now - G.blendAt > 300) {
+    const b = blendModel(G.mem, cur);
+    if (b) { G.model = b.model; G.blendAt = now; }
+  }
   if (G.mode === 'carte' && now - (G.statsAt || 0) > 1000) { G.statsAt = now; renderStats(); } // la carte affiche la tenue en direct
   // On signale après 1,5 s au-delà du seuil ; on lève le signal après 1 s revenu nettement en dessous.
   if (c.level >= 1) {
@@ -670,7 +691,8 @@ function buildExport() {
     timings: T, targets: C.pts,
     pursuit: { t0_ms: Math.round(P.t0 - REC.t0), ...{ lead: P.lead, dur: P.dur, cx: P.cx, cy: P.cy, ax: P.ax, ay: P.ay }, formula: 'x = cx + ax*sin(3wt), y = cy + ay*sin(2wt), w = 2*pi/dur' },
     wiggle: { t0_ms: Math.round(WG.t0 - REC.t0), dur: WG.dur },
-    calibration: c ? { set: c.setName, lambda: c.lambda, cvErrPx: c.cvErr, cvErrXPx: c.cvErrX, cvErrYPx: c.cvErrY, jitterPx: c.jitter, alt: c.alt, perTarget: c.perTarget, nSamples: c.nSamples, nTargets: c.nTargets, head: G.head , quick: !!c.quick, checkPx: c.check ?? null, fitPx: c.fit ?? null, pose: G.pose0 } : null,
+    calibration: c ? { set: c.setName, lambda: c.lambda, cvErrPx: c.cvErr, cvErrXPx: c.cvErrX, cvErrYPx: c.cvErrY, jitterPx: c.jitter, alt: c.alt, perTarget: c.perTarget, nSamples: c.nSamples, nTargets: c.nTargets, head: G.head , quick: !!c.quick, checkPx: c.check ?? null, fitPx: c.fit ?? null, pose: G.pose0,
+      memory: G.mem.map((e) => ({ kind: e.kind, nTargets: e.nTargets, lambda: e.lambda, pose: e.pose, at: new Date(e.at).toISOString() })) } : null,
     columns: REC_COLUMNS, landmarkIndex: REC_LM, blendshapeNames: REC_BS,
     frames: REC.frames,
   };
@@ -781,7 +803,7 @@ function openMesures(note) {
 function liveStep(m, now) {
   if (G.cal) watchPose(m, now);
   if (!G.cal || !m || !S.eyesOpen) return; // clignement ou visage perdu : le point reste où il était
-  const p = predict(G.cal.model, m.f);
+  const p = predict(G.model || G.cal.model, m.f);
   G.raw = p;
   const q = G.filter.push(p[0], p[1], now / 1000);
   G.gaze = [clamp(q[0], 0, G.vw), clamp(q[1], 0, G.vh)];
@@ -854,11 +876,12 @@ function renderStats() {
   if (c.quick) lines.push('Recalibré depuis sur 5 points : carte et précision de la dernière calibration complète.');
   if (G.pose) {
     const pct = Math.round(G.pose.dist * 100);
-    lines.push(`tenue depuis la calibration : tête tournée de ${fr(G.pose.rot)}° · déplacée de ${fr(G.pose.shift)} cm · distance ${pct > 0 ? '+' : pct < 0 ? '−' : ''}${Math.abs(pct)} %`);
+    lines.push(`${G.mem.length > 1 ? `${G.mem.length} tenues apprises · écart à la plus proche` : 'écart à la tenue apprise'} : tête tournée de ${fr(G.pose.rot)}° · déplacée de ${fr(G.pose.shift)} cm · distance ${pct > 0 ? '+' : pct < 0 ? '−' : ''}${Math.abs(pct)} %`);
   }
   el.stats.replaceChildren(...lines.map((t) => {
     const d = document.createElement('div'); d.textContent = t; return d;
   }));
+  $('btnForget').hidden = G.mem.length < 2;
 }
 
 function drawLive(now) {
@@ -945,7 +968,7 @@ function hideBanner() { el.banner.hidden = true; }
 function updateBanner() {
   if (!G.cal) { hideBanner(); return; }
   if (!G.sized) showBanner('L\'écran a changé de taille : le repère n\'est plus bon.');
-  else if (G.moved) showBanner('Tu as changé de position : le point n\'est plus fiable. Reprends ta place, ou recalibre.');
+  else if (G.moved) showBanner('Position nouvelle : le point est moins fiable. Recalibre pour que je l\'apprenne, ou reprends ta place.');
   else hideBanner();
 }
 
@@ -1120,6 +1143,8 @@ el.btnRetry.addEventListener('click', () => startSession(SEQ.kind === 'rapide' &
 el.btnRecal.addEventListener('click', () => startSession(G.cal ? 'rapide' : 'calib'));
 el.bannerBtn.addEventListener('click', () => startSession(G.cal ? 'rapide' : 'calib'));
 $('btnFull').addEventListener('click', () => startSession('calib'));
+// Si une calibration a mal tourné, elle fausse le mélange : ce bouton ne garde que la dernière.
+$('btnForget').addEventListener('click', () => { G.mem = G.mem.slice(-1); G.model = null; G.blendAt = 0; renderStats(); });
 el.btnBack.addEventListener('click', () => show('preview'));
 
 // Mesures : fichier complet ou résumé à coller

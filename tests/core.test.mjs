@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import {
   LM, extractFeatures, calibrate, calibrateQuick, predict, fitRidge, FixationFilter, pickZone, BlinkGate,
   CALIB_TARGETS, QUICK_TARGETS, suggestGrid, median, distanceCm, poseOf, poseChange, POSE_LIMITS,
+  ridgeStats, fitRidgeBlend, blendModel, poseWeight,
 } from '../regard/gaze-core.js';
 import { SimFace } from '../regard/sim.js';
 
@@ -192,6 +193,40 @@ check('tenue : rien quand la tête se balance, un signal quand elle se déplace,
   assert.ok(!small.moved, 'décalée de 1,5 cm et inclinée de 2° : pas de signal (niveau ' + small.level.toFixed(2) + ')');
   assert.equal(poseChange(null, ref), null);
   assert.ok(POSE_LIMITS.shift > 0 && POSE_LIMITS.rot > 0 && POSE_LIMITS.dist > 0);
+});
+check('mémoire des tenues : le mélange redonne le modèle d\'une calibration seule, et celui de deux réunies', () => {
+  const simA = new SimFace({ seed: 41 }), simB = new SimFace({ seed: 42 });
+  simB.offset = { tx: 0, ty: 4, tz: 0, yaw: 0, pitch: 0, roll: 0 };
+  const a = runCalibration(simA), b = runCalibration(simB);
+  const sel = [0, 1, 2, 3, 4, 5, 6, 7];
+  const close = (m1, m2, tol = 1e-6) => m1.wx.every((v, j) => Math.abs(v - m2.wx[j]) < tol && Math.abs(m1.wy[j] - m2.wy[j]) < tol) && Math.abs(m1.mean[0] - m2.mean[0]) < 1e-6 && Math.abs(m1.mean[1] - m2.mean[1]) < 1e-6;
+  const sa = ridgeStats(a, sel), sb = ridgeStats(b, sel);
+  assert.ok(close(fitRidgeBlend([{ stats: sa, w: 1 }], 0.01), fitRidge(a, sel, 0.01)), 'une seule calibration');
+  assert.ok(close(fitRidgeBlend([{ stats: sa, w: 1 }, { stats: sb, w: 1 }], 0.01), fitRidge([...a, ...b], sel, 0.01)), 'deux calibrations de même poids');
+  assert.ok(close(fitRidgeBlend([{ stats: sa, w: 3 }, { stats: sb, w: 1 }], 0.01), fitRidge([...a, ...a, ...a, ...b], sel, 0.01)), 'poids 3 = compter trois fois');
+  // blendModel : dans la tenue d'une calibration, c'est elle qui domine ; une seule entrée dans sa tenue redonne son modèle.
+  const pa = poseOf(a.map((r) => r.f)), pb = poseOf(b.map((r) => r.f));
+  const ea = { stats: sa, lambda: 0.01, pose: pa }, eb = { stats: sb, lambda: 0.01, pose: pb };
+  const solo = blendModel([ea], pa);
+  assert.ok(close(solo.model, fitRidge(a, sel, 0.01)) && solo.nearest === 0 && Math.abs(solo.lambda - 0.01) < 1e-12);
+  const inA = blendModel([ea, eb], pa), inB = blendModel([ea, eb], pb);
+  assert.ok(inA.levels[0] === 0 && inA.levels[1] > 1 && inB.levels[1] === 0 && inB.levels[0] > 1, 'écarts : ' + inA.levels.map((v) => v.toFixed(2)));
+  assert.ok(poseWeight(0) / poseWeight(1) > 40, 'une tenue au seuil pèse bien moins que la tenue du moment');
+  assert.equal(blendModel([], pa), null);
+});
+check('mémoire des tenues : deux tenues apprises servent entre les deux, sans rien coûter sur place', () => {
+  // Trois têtes simulées identiques, à 0, 2 et 4 cm : on calibre à 0 et à 4, on essaie à 2 sans calibrer.
+  const mk = (ty) => { const s = new SimFace({ seed: 77 }); s.offset = { tx: 0, ty, tz: 0, yaw: 0, pitch: 0, roll: 0 }; return s; };
+  const s0 = mk(0), s4 = mk(4), s2 = mk(2);
+  const c0 = calibrate(runCalibration(s0)), c4 = calibrate(runCalibration(s4));
+  const pose = (sim) => { const fs = []; for (let i = 0; i < 40; i++) fs.push(extractFeatures(sim.frame(0.5 * sim.vw, 0.5 * sim.vh), IMG_W, IMG_H).f); return poseOf(fs); };
+  const e0 = { stats: c0.stats, lambda: c0.lambdaYeux, pose: pose(s0) }, e4 = { stats: c4.stats, lambda: c4.lambdaYeux, pose: pose(s4) };
+  const mid = pose(s2);
+  const single = testError(s2, c0.model, 150).mean;
+  const both = testError(s2, blendModel([e0, e4], mid).model, 150).mean;
+  assert.ok(both < 0.6 * single, `à mi-chemin : ${both.toFixed(0)} px avec deux tenues, ${single.toFixed(0)} px avec une seule`);
+  const home = testError(s0, c0.model, 150).mean, homeMem = testError(s0, blendModel([e0, e4], pose(s0)).model, 150).mean;
+  assert.ok(homeMem < 1.25 * home + 5, `sur place : ${homeMem.toFixed(0)} px avec la mémoire, ${home.toFixed(0)} px sans`);
 });
 
 console.log('\n== Chaîne complète sur visage simulé ==');

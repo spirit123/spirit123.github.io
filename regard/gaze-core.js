@@ -341,6 +341,8 @@ export function calibrate(samples, { minPerTarget = 6, minTargets = 7 } = {}) {
     cvErr: pick.cv.mean, cvErrX: pick.cv.ax, cvErrY: pick.cv.ay, perTarget: pick.cv.per, jitter: median(spreads),
     nTargets: groups.size, nSamples: all.length,
     alt: { yeux: best.yeux.cv.mean, 'yeux+tête': best['yeux+tête'].cv.mean },
+    // Pour la mémoire des tenues : le résumé de ces images, et le réglage du modèle « yeux » seul.
+    stats: ridgeStats(all, FEATURE_SETS.yeux), lambdaYeux: best.yeux.lambda,
   };
 }
 
@@ -383,7 +385,10 @@ export function calibrateQuick(samples, { minPerTarget = 6, lambda = 0.1 } = {})
     spreads.push(Math.sqrt(ps.reduce((a, p) => a + (p[0] - cx) ** 2 + (p[1] - cy) ** 2, 0) / ps.length));
     fit += Math.hypot(median(ps.map((p) => p[0])) - rows[0].x, median(ps.map((p) => p[1])) - rows[0].y) / groups.size;
   }
-  return { ok: true, quick: true, model, setName: 'yeux', lambda, check, fit, jitter: median(spreads), nTargets: groups.size, nSamples: all.length };
+  return {
+    ok: true, quick: true, model, setName: 'yeux', lambda, check, fit, jitter: median(spreads), nTargets: groups.size, nSamples: all.length,
+    stats: ridgeStats(all, sel), lambdaYeux: lambda,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -416,6 +421,85 @@ export function poseChange(ref, cur) {
   const dist = ref.sc / cur.sc - 1; // le visage paraît plus petit quand il s'éloigne
   const level = Math.max(rot / POSE_LIMITS.rot, shift / POSE_LIMITS.shift, Math.abs(dist) / POSE_LIMITS.dist);
   return { rot, shift, dist, level, moved: level >= 1 };
+}
+
+// ---------------------------------------------------------------------------
+// Mémoire des tenues : plusieurs calibrations, mélangées selon la tenue du moment
+// ---------------------------------------------------------------------------
+// Mesuré sur quatre séances réelles, dans quatre tenues : un modèle appris dans une seule tenue perd vite ailleurs
+// (74 à 117 px), un modèle nourri de trois tenues tient dans une quatrième située entre elles (59 à 70 px, contre 56 à 61
+// sur place). En pesant chaque calibration selon la ressemblance de sa tenue avec la tenue actuelle, on ne perd rien là
+// où l'on a calibré, et l'on garde ce bénéfice entre deux tenues apprises.
+
+/** Résumé d'une calibration, suffisant pour refaire la régression : des sommes, pas les images. */
+export function ridgeStats(samples, sel = FEATURE_SETS.yeux) {
+  const d = sel.length;
+  const st = { n: 0, sel: sel.slice(), sx: new Float64Array(d), sy: [0, 0], sxx: Array.from({ length: d }, () => new Float64Array(d)), sxy: Array.from({ length: d }, () => [0, 0]) };
+  const v = new Float64Array(d);
+  for (const s of samples) {
+    for (let j = 0; j < d; j++) v[j] = s.f[sel[j]];
+    st.n++; st.sy[0] += s.x; st.sy[1] += s.y;
+    for (let j = 0; j < d; j++) {
+      st.sx[j] += v[j]; st.sxy[j][0] += v[j] * s.x; st.sxy[j][1] += v[j] * s.y;
+      for (let k = 0; k <= j; k++) st.sxx[j][k] += v[j] * v[k];
+    }
+  }
+  for (let j = 0; j < d; j++) for (let k = 0; k < j; k++) st.sxx[k][j] = st.sxx[j][k];
+  return st;
+}
+
+/**
+ * Régression sur plusieurs résumés pondérés. Avec un seul résumé de poids 1, c'est exactement fitRidge sur ses images.
+ * @param parts [{ stats, w }]  w : poids de la calibration (toutes ses images pèsent w)
+ */
+export function fitRidgeBlend(parts, lambda) {
+  const sel = parts[0].stats.sel, d = sel.length;
+  let N = 0;
+  const mu = new Float64Array(d), my = [0, 0];
+  for (const { stats, w } of parts) {
+    N += w * stats.n; my[0] += w * stats.sy[0]; my[1] += w * stats.sy[1];
+    for (let j = 0; j < d; j++) mu[j] += w * stats.sx[j];
+  }
+  for (let j = 0; j < d; j++) mu[j] /= N;
+  my[0] /= N; my[1] /= N;
+  const A = Array.from({ length: d }, () => new Array(d).fill(0));
+  const B = Array.from({ length: d }, () => [0, 0]);
+  for (const { stats, w } of parts) {
+    for (let j = 0; j < d; j++) {
+      B[j][0] += w * stats.sxy[j][0]; B[j][1] += w * stats.sxy[j][1];
+      for (let k = 0; k < d; k++) A[j][k] += w * stats.sxx[j][k];
+    }
+  }
+  for (let j = 0; j < d; j++) {
+    for (let k = 0; k < d; k++) A[j][k] = A[j][k] / N - mu[j] * mu[k];
+    A[j][j] += lambda;
+    B[j][0] = B[j][0] / N - mu[j] * my[0]; B[j][1] = B[j][1] / N - mu[j] * my[1];
+  }
+  const Wm = solveSPD(A, B);
+  return { sel: sel.slice(), mu, mean: my, wx: Wm.map((r) => r[0]), wy: Wm.map((r) => r[1]) };
+}
+
+/** Poids d'une calibration gardée : fort quand sa tenue est celle du moment (écart 0), faible au-delà du seuil (écart 1). */
+export function poseWeight(level) { return 1 / (0.02 + level * level); }
+
+/**
+ * Modèle du moment, à partir des calibrations gardées et de la tenue actuelle.
+ * @param entries [{ stats, lambda, pose }]  une entrée par calibration gardée
+ * @param cur     tenue actuelle (poseOf) ; absente, toutes les calibrations pèsent pareil
+ * @returns { model, nearest, levels, lambda }  nearest : écart à la tenue apprise la plus proche (1 = seuil)
+ */
+export function blendModel(entries, cur) {
+  if (!entries || !entries.length) return null;
+  const levels = entries.map((e) => { const c = cur && poseChange(e.pose, cur); return c ? c.level : 0; });
+  const parts = entries.map((e, i) => ({ stats: e.stats, w: poseWeight(levels[i]) }));
+  // Le réglage suit les calibrations qui pèsent : une seule entrée dans sa propre tenue, et l'on retrouve exactement
+  // son modèle. Loin de toute tenue apprise, on lisse davantage : mesuré, cela aide à tenir ailleurs (97 → 90 px avec
+  // une seule tenue en mémoire) sans rien coûter sur place.
+  let num = 0, den = 0;
+  parts.forEach((p, i) => { num += p.w * p.stats.n * entries[i].lambda; den += p.w * p.stats.n; });
+  const nearest = Math.min(...levels);
+  const lambda = num / den + 0.05 * Math.min(1, nearest * nearest);
+  return { model: fitRidgeBlend(parts, lambda), nearest, levels, lambda };
 }
 
 // ---------------------------------------------------------------------------

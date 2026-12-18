@@ -24,6 +24,9 @@ body{background:var(--papier);color:var(--encre);font:16px/1.5 var(--sans);overf
 button{font:inherit;color:inherit;cursor:pointer}
 [hidden]{display:none!important}
 .screen{position:fixed;inset:0;display:flex;flex-direction:column}
+/* Téléphone tenu tête en bas (caméra sous l'écran) : chaque écran fait un demi-tour, pour rester lisible. */
+body.tete-en-bas .screen{transform:rotate(180deg)}
+body.tete-en-bas{--haut:env(safe-area-inset-bottom,0px);--bas:env(safe-area-inset-top,0px)}
 #cam{position:fixed;left:0;top:0;width:4px;height:4px;opacity:0;pointer-events:none}
 .primary{appearance:none;border:0;border-radius:999px;background:var(--encre);color:var(--papier);
   padding:.95rem 1.5rem;font-weight:600;font-size:1.05rem;min-height:3.25rem;width:100%}
@@ -86,7 +89,7 @@ button{font:inherit;color:inherit;cursor:pointer}
     <canvas id="pv" width="360" height="480" aria-label="Aperçu de la caméra"></canvas>
     <canvas id="eyes" width="720" height="180" aria-label="Gros plan sur les yeux"></canvas>
     <p class="cap">Gros plan : les cercles doivent coller à tes iris.</p>
-    <button id="btnFlip" class="lien" aria-pressed="false">Mon visage apparaît à l'envers : retourner l'image</button>
+    <button id="btnFlip" class="lien" aria-pressed="false">Téléphone tenu tête en bas ? Retourner la page</button>
     <p id="pvStatus" role="status">Je cherche ton visage…</p>
     <button id="btnCalib" class="primary" disabled>Calibrer · 25 secondes</button>
     <button id="btnSeance" class="quiet" disabled>Séance de mesure · 1 minute</button>

@@ -61,7 +61,7 @@ const SEQ = { kind: 'calib', stage: 'idle', run: 0 };
 const P = { t0: 0, lead: 1000, dur: 20000, cx: 0, cy: 0, ax: 0, ay: 0 }; // poursuite : le point parcourt l'écran
 const WG = { t0: 0, dur: 8000 };                                         // tête : le point reste au centre
 // Enregistrement brut de la dernière séance, pour l'analyse hors ligne
-const REC = { kind: '', t0: 0, startedAt: '', frames: [], bsIdx: null, withEyes: false, eyes: [], skip: [0, 0, 0] };
+const REC = { kind: '', t0: 0, startedAt: '', frames: [], bsIdx: null, withEyes: false, eyes: [], skip: [0, 0, 0], flip: false };
 // Images des yeux (option, sur demande explicite) : fenêtre de pixels bruts de la caméra autour de chaque œil, en gris.
 const CROP = { w: 120, h: 60 };
 const cropCanvas = document.createElement('canvas');
@@ -196,7 +196,8 @@ function simGaze(now) {
   }
   if (S.screen === 'calib' && SEQ.stage === 'pursuit') return pursuitPos(now - 120); // l'œil suit avec un léger retard
   if (S.screen === 'calib') return [C.vw / 2 || innerWidth / 2, C.vh / 2 || innerHeight / 2];
-  return [pointer.x, pointer.y];
+  // Page retournée : le doigt est repéré sur l'écran physique, les cibles dans la page.
+  return S.flip ? [innerWidth - pointer.x, innerHeight - pointer.y] : [pointer.x, pointer.y];
 }
 
 function tick(now) {
@@ -522,7 +523,7 @@ const EYES_FILE = `yeux-${CROP.w}x${CROP.h}-gris.bin`;
 
 function recStart(kind) {
   REC.kind = kind; REC.t0 = performance.now(); REC.startedAt = new Date().toISOString();
-  REC.frames = []; REC.bsIdx = null;
+  REC.frames = []; REC.bsIdx = null; REC.flip = S.flip;
   REC.withEyes = kind === 'seance' && el.optYeux.checked && !SIM;
   REC.eyes = []; REC.skip = [0, 0, 0];
 }
@@ -596,7 +597,10 @@ function buildExport() {
       screen: [screen.width, screen.height], orientation: (screen.orientation && screen.orientation.type) || '',
       frame: [S.frameW, S.frameH], fps: Math.round(S.fps * 10) / 10, delegate: S.delegate,
       camera: { label: track ? track.label : '', width: set.width, height: set.height, frameRate: set.frameRate, facingMode: set.facingMode },
-      cameras: cams.map((d) => d.label), cameraIndex: camIndex, cmPerPxAssumed: CM_PER_PX, flipped: S.flip, distanceCm: Math.round(G.dist * 10) / 10,
+      cameras: cams.map((d) => d.label), cameraIndex: camIndex, cmPerPxAssumed: CM_PER_PX, distanceCm: Math.round(G.dist * 10) / 10,
+      // Téléphone tenu tête en bas : l'image est analysée après un demi-tour (les repères restent dans l'image d'origine)
+      // et la page est affichée après un demi-tour : x et y sont ceux de la personne, la caméra est du côté des grands y.
+      flipped: REC.flip, pageRotated: REC.flip, cameraSide: REC.flip ? 'bas' : 'haut',
     },
     eyeImages: REC.eyes.length ? {
       file: EYES_FILE, width: CROP.w, height: CROP.h, count: REC.eyes.length / 2,
@@ -616,7 +620,7 @@ function buildSummary() {
   const n = recCounts();
   const out = [
     'Regard · résumé des mesures · v2',
-    `écran ${C.vw}×${C.vh} px CSS · dpr ${window.devicePixelRatio} · caméra ${S.frameW}×${S.frameH} · ${Math.round(S.fps)} img/s · ${S.delegate}`,
+    `écran ${C.vw}×${C.vh} px CSS · dpr ${window.devicePixelRatio} · caméra ${S.frameW}×${S.frameH} · ${Math.round(S.fps)} img/s · ${S.delegate}${REC.flip ? ' · téléphone tête en bas (caméra en bas)' : ''}`,
     `images : points ${n[0]} · poursuite ${n[1]} · tête ${n[2]}`,
   ];
   if (c) out.push(`validation croisée : yeux ${px(c.alt.yeux)} · yeux+tête ${px(c.alt['yeux+tête'])} → « ${c.setName} », λ ${c.lambda} · largeur ${px(c.cvErrX)} · hauteur ${px(c.cvErrY)} · tremblement ${px(c.jitter)} · distance ≈ ${Math.round(G.dist)} cm`);
@@ -941,7 +945,10 @@ $('btnFlip').addEventListener('click', async () => {
   S.flip = !S.flip;
   blink = new BlinkGate(); S.dist = 0;
   b.setAttribute('aria-pressed', String(S.flip));
-  b.textContent = S.flip ? 'Image retournée ✓ · toucher pour annuler' : 'Mon visage apparaît à l\'envers : retourner l\'image';
+  b.textContent = S.flip ? 'Page retournée ✓ · caméra en bas · toucher pour annuler' : 'Téléphone tenu tête en bas ? Retourner la page';
+  // La page fait un demi-tour elle aussi : téléphone à l'envers, tout reste à l'endroit pour la personne.
+  document.body.classList.toggle('tete-en-bas', S.flip);
+  viewQuarter = S.flip ? 2 : 0; // sens attendu du visage dans l'image, en attendant que le suivi le retrouve
   // Le suivi garde en mémoire le visage qu'il croyait voir : on le relance pour qu'il reparte de zéro.
   if (landmarker && !SIM) {
     const old = landmarker; landmarker = null;

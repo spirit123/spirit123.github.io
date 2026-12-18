@@ -1,0 +1,151 @@
+// Tests du calcul sur un visage simulé. Lancer : node tests/core.test.mjs
+import assert from 'node:assert/strict';
+import {
+  LM, extractFeatures, calibrate, predict, fitRidge, FixationFilter, pickZone, BlinkGate,
+  CALIB_TARGETS, suggestGrid, median,
+} from '../regard/gaze-core.js';
+import { SimFace } from '../regard/sim.js';
+
+const IMG_W = 480, IMG_H = 640;
+let failures = 0;
+function check(name, fn) {
+  try { fn(); console.log('  ok   ' + name); }
+  catch (e) { failures++; console.log('  FAIL ' + name + '\n       ' + e.message); }
+}
+
+function runCalibration(sim, { settle = 8, frames = 27 } = {}) {
+  const samples = [];
+  CALIB_TARGETS.forEach(([fx, fy], g) => {
+    const x = fx * sim.vw, y = fy * sim.vh;
+    for (let i = 0; i < settle; i++) sim.frame(x, y);
+    for (let i = 0; i < frames; i++) {
+      const m = extractFeatures(sim.frame(x, y), IMG_W, IMG_H);
+      if (m) samples.push({ f: m.f, x, y, g });
+    }
+  });
+  return samples;
+}
+
+function testError(sim, model, n = 250, framesPer = 6) {
+  // Erreur sur des points tirés au hasard dans l'écran, médiane de quelques images par point.
+  const errs = [];
+  const rnd = sim.rand;
+  for (let i = 0; i < n; i++) {
+    const x = (0.06 + 0.88 * rnd()) * sim.vw, y = (0.05 + 0.9 * rnd()) * sim.vh;
+    for (let j = 0; j < 6; j++) sim.frame(x, y);
+    const px = [], py = [];
+    for (let j = 0; j < framesPer; j++) {
+      const m = extractFeatures(sim.frame(x, y), IMG_W, IMG_H);
+      const p = predict(model, m.f); px.push(p[0]); py.push(p[1]);
+    }
+    errs.push(Math.hypot(median(px) - x, median(py) - y));
+  }
+  return { mean: errs.reduce((a, b) => a + b, 0) / n, med: median(errs) };
+}
+
+const cm = (px, sim) => (px * sim.cmPerPx).toFixed(2) + ' cm';
+
+console.log('\n== Briques de base ==');
+check('fitRidge retrouve une relation linéaire connue', () => {
+  const s = [];
+  let seed = 7; const r = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  for (let i = 0; i < 200; i++) {
+    const f = Float64Array.from({ length: 14 }, () => r() * 2 - 1);
+    s.push({ f, x: 300 + 40 * f[0] - 25 * f[2] + 5 * f[5], y: 500 + 60 * f[2] + 10 * f[1], g: i % 13 });
+  }
+  const m = fitRidge(s, [0, 1, 2, 3, 4, 5, 6, 7], 1e-9);
+  const p = predict(m, s[3].f);
+  assert.ok(Math.abs(p[0] - s[3].x) < 1e-3 && Math.abs(p[1] - s[3].y) < 1e-3);
+});
+check('extractFeatures refuse un visage incomplet', () => {
+  assert.equal(extractFeatures(null, IMG_W, IMG_H), null);
+  assert.equal(extractFeatures(new Array(468).fill({ x: 0.5, y: 0.5, z: 0 }), IMG_W, IMG_H), null);
+});
+check('regard vers la droite de l\'écran et vers le bas : les mesures bougent dans le bon sens', () => {
+  const sim = new SimFace({ seed: 3, noise: 0, fixNoise: 0, sway: { pos: 0, ang: 0 } });
+  const a = extractFeatures(sim.frame(0.1 * sim.vw, 0.5 * sim.vh), IMG_W, IMG_H).f;
+  const b = extractFeatures(sim.frame(0.9 * sim.vw, 0.5 * sim.vh), IMG_W, IMG_H).f;
+  const c = extractFeatures(sim.frame(0.5 * sim.vw, 0.1 * sim.vh), IMG_W, IMG_H).f;
+  const d = extractFeatures(sim.frame(0.5 * sim.vw, 0.9 * sim.vh), IMG_W, IMG_H).f;
+  // L'écran vu par la personne est en miroir de l'image caméra : droite écran = gauche image.
+  assert.ok(b[0] < a[0] && b[1] < a[1], 'h doit diminuer quand on regarde à droite de l\'écran');
+  assert.ok(d[2] > c[2] && d[3] > c[3], 'v doit augmenter quand on regarde vers le bas');
+  assert.ok(Math.abs(a[8]) < 0.05 && Math.abs(a[9]) < 0.6, 'tête de face : lacet proche de zéro');
+});
+check('les iris sont rattachés au bon œil même si les numéros sont inversés', () => {
+  const sim = new SimFace({ seed: 4, noise: 0, fixNoise: 0, sway: { pos: 0, ang: 0 } });
+  const lm = sim.frame(100, 300);
+  const f1 = extractFeatures(lm, IMG_W, IMG_H).f;
+  const sw = lm.slice();
+  [[LM.R_IRIS, LM.L_IRIS], ...LM.R_RING.map((r, i) => [r, LM.L_RING[i]])].forEach(([a, b]) => { const t = sw[a]; sw[a] = sw[b]; sw[b] = t; });
+  const f2 = extractFeatures(sw, IMG_W, IMG_H).f;
+  assert.ok(Math.abs(f1[0] - f2[0]) < 0.05 && Math.abs(f1[1] - f2[1]) < 0.05);
+});
+check('BlinkGate écarte un clignement et garde un regard vers le bas', () => {
+  const sim = new SimFace({ seed: 5 });
+  const gate = new BlinkGate();
+  for (let i = 0; i < 30; i++) gate.update(extractFeatures(sim.frame(200, 400), IMG_W, IMG_H).open);
+  let downOk = 0;
+  for (let i = 0; i < 20; i++) if (gate.update(extractFeatures(sim.frame(200, 880), IMG_W, IMG_H).open)) downOk++;
+  assert.ok(downOk >= 19, 'regard en bas gardé : ' + downOk + '/20');
+  sim.blink = 5;
+  let closedSeen = 0;
+  for (let i = 0; i < 4; i++) if (!gate.update(extractFeatures(sim.frame(200, 400), IMG_W, IMG_H).open)) closedSeen++;
+  assert.ok(closedSeen >= 3, 'clignement vu : ' + closedSeen + '/4');
+});
+check('FixationFilter : stable sur place, saut franc après 3 images ailleurs', () => {
+  const f = new FixationFilter({ radius: 60, tau: 0.18, jumpN: 3 });
+  let p;
+  for (let i = 0; i < 30; i++) p = f.push(200 + (i % 2 ? 15 : -15), 300, i / 30);
+  assert.ok(Math.abs(p[0] - 200) < 8, 'reste près de 200 : ' + p[0]);
+  p = f.push(600, 700, 1.0); assert.ok(Math.abs(p[0] - 200) < 8, 'une image isolée est ignorée');
+  p = f.push(605, 695, 1.03); p = f.push(598, 702, 1.06);
+  assert.ok(Math.abs(p[0] - 600) < 10 && Math.abs(p[1] - 700) < 10, 'a sauté : ' + p);
+});
+check('pickZone : marge anti-clignotement sur les frontières', () => {
+  assert.equal(pickZone(null, 10, 10, 3, 3, 300, 300), 0);
+  assert.equal(pickZone(0, 105, 50, 3, 3, 300, 300), 0, 'juste après la frontière : on reste');
+  assert.equal(pickZone(0, 125, 50, 3, 3, 300, 300), 1, 'nettement dans la case voisine : on change');
+  assert.equal(pickZone(8, -50, 900, 3, 3, 300, 300), 6, 'hors écran : case la plus proche');
+});
+check('suggestGrid donne des cases plus grandes que l\'erreur', () => {
+  const g = suggestGrid(100, 412, 915);
+  assert.ok(412 / g.cols >= 200 || g.cols === 2); assert.ok(g.rows >= 2 && g.rows <= 8);
+});
+
+console.log('\n== Chaîne complète sur visage simulé ==');
+const scenarios = [
+  { name: 'écran plié, téléphone à 30 cm', opts: { seed: 11, vw: 412, vh: 915, cmPerPx: 0.0159 } },
+  { name: 'écran déplié, téléphone à 30 cm', opts: { seed: 12, vw: 700, vh: 780, cmPerPx: 0.0194, camY: -30 } },
+  { name: 'écran déplié, posé à 45 cm, bruit ×2', opts: { seed: 13, vw: 700, vh: 780, cmPerPx: 0.0194, dist: 45, noise: 2 } },
+];
+for (const sc of scenarios) {
+  const sim = new SimFace(sc.opts);
+  const res = calibrate(runCalibration(sim));
+  check(sc.name + ' : calibration réussie', () => assert.ok(res.ok && res.nTargets === 13));
+  if (!res.ok) continue;
+  const te = testError(sim, res.model);
+  console.log(`       modèle « ${res.setName} », λ=${res.lambda} · estimation ${cm(res.cvErr, sim)} · mesuré ${cm(te.mean, sim)} (médiane ${cm(te.med, sim)}) · tremblement ${cm(res.jitter, sim)}`);
+  console.log(`       validation croisée : yeux ${cm(res.alt.yeux, sim)}, yeux+tête ${cm(res.alt['yeux+tête'], sim)}`);
+  check(sc.name + ' : erreur mesurée sous 2 cm', () => assert.ok(te.mean * sim.cmPerPx < 2.0, cm(te.mean, sim)));
+  check(sc.name + ' : l\'estimation annoncée est du bon ordre (entre ×0,5 et ×3 du mesuré)', () => {
+    const ratio = res.cvErr / te.mean; assert.ok(ratio > 0.5 && ratio < 3, 'rapport ' + ratio.toFixed(2));
+  });
+
+  // Sensibilité aux mouvements après la calibration (sans recalibrer).
+  const moves = [
+    ['tête décalée de 1 cm', (s) => { s.offset.tx = 1; }],
+    ['tête tournée de 3°', (s) => { s.offset.yaw = 3; }],
+    ['téléphone incliné de 2°', (s) => { s.cam.yaw = 2; }],
+    ['recul de 3 cm', (s) => { s.offset.tz = 3; }],
+  ];
+  for (const [label, apply] of moves) {
+    sim.offset = { tx: 0, ty: 0, tz: 0, yaw: 0, pitch: 0, roll: 0 }; sim.cam = { yaw: 0, pitch: 0 };
+    apply(sim);
+    const e = testError(sim, res.model, 120);
+    console.log(`       ${label.padEnd(26)} -> ${cm(e.mean, sim)}`);
+  }
+}
+
+console.log(failures ? `\n${failures} test(s) en échec` : '\nTous les tests passent');
+process.exit(failures ? 1 : 0);

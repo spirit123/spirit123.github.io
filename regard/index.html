@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Regard — test de suivi des yeux</title>
+<meta name="description" content="Page de test : la caméra selfie suit tes iris et estime le point de l'écran que tu fixes. L'image reste sur l'appareil.">
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="#f1ecdf">
+<link rel="icon" href="data:,">
+<style>
+/* La page est claire exprès : l'écran éclaire le visage, ce qui aide la caméra. */
+:root{
+  --papier:#f1ecdf; --papier-2:#e7e0cf; --encre:#1d1b16; --gris:#6b6557; --filet:rgba(29,27,22,.16);
+  --regard:#d9482b; --regard-doux:rgba(217,72,43,.16); --ok:#2f6b4f;
+  --serif:"Iowan Old Style","Palatino Linotype",Palatino,Georgia,ui-serif,serif;
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  --bas:env(safe-area-inset-bottom,0px); --haut:env(safe-area-inset-top,0px);
+}
+*,*::before,*::after{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--papier);color:var(--encre);font:16px/1.5 var(--sans);overflow:hidden;
+  -webkit-tap-highlight-color:transparent;overscroll-behavior:none;user-select:none;-webkit-user-select:none}
+button{font:inherit;color:inherit;cursor:pointer}
+[hidden]{display:none!important}
+.screen{position:fixed;inset:0;display:flex;flex-direction:column}
+#cam{position:fixed;left:0;top:0;width:4px;height:4px;opacity:0;pointer-events:none}
+.primary{appearance:none;border:0;border-radius:999px;background:var(--encre);color:var(--papier);
+  padding:.95rem 1.5rem;font-weight:600;font-size:1.05rem;min-height:3.25rem;width:100%}
+.primary:disabled{opacity:.38}
+.quiet{appearance:none;border:1px solid var(--filet);border-radius:999px;background:transparent;
+  padding:.7rem 1.2rem;min-height:2.9rem;width:100%}
+.msg{min-height:1.5em;margin:.75rem 0 0;color:var(--gris);font-size:.95rem;text-align:center}
+.msg.err{color:var(--regard)}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+
+<video id="cam" playsinline muted></video>
+
+<!-- 1. Accueil -->
+<style>
+#home{overflow:auto;padding:calc(2.2rem + var(--haut)) 1.4rem calc(1.6rem + var(--bas))}
+#home .col{margin:auto;width:100%;max-width:27rem}
+#home h1{font:600 3.1rem/1 var(--serif);letter-spacing:-.02em;margin:0}
+#home h1 span{color:var(--regard)}
+#home .lead{font:400 1.3rem/1.35 var(--serif);margin:.7rem 0 1.8rem;text-wrap:balance}
+.consignes{list-style:none;margin:0 0 1.8rem;padding:0;border-top:1px solid var(--filet)}
+.consignes li{display:flex;gap:.9rem;align-items:baseline;padding:.8rem 0;border-bottom:1px solid var(--filet)}
+.consignes b{font:600 .8rem/1 var(--sans);letter-spacing:.08em;color:var(--regard);min-width:1.2rem}
+.fine{color:var(--gris);font-size:.85rem;margin:1.1rem 0 0;text-align:center}
+</style>
+<main id="home" class="screen">
+  <div class="col">
+    <h1>Regard<span>.</span></h1>
+    <p class="lead">Ton téléphone peut-il savoir ce que tu fixes ? On le mesure en une minute.</p>
+    <ul class="consignes">
+      <li><b>1</b><span>Mets-toi face à une lumière, pas dos à une fenêtre.</span></li>
+      <li><b>2</b><span>Pose le téléphone, ou tiens-le bien stable, à 30 ou 40 cm.</span></li>
+      <li><b>3</b><span>Garde la tête immobile : seuls tes yeux bougent.</span></li>
+    </ul>
+    <button id="btnStart" class="primary">Ouvrir la caméra</button>
+    <p id="homeMsg" class="msg" role="status"></p>
+    <p class="fine">L'image de la caméra est analysée sur ton appareil et n'en sort pas.</p>
+  </div>
+</main>
+
+<!-- 2. Aperçu : vérifier que les yeux sont bien suivis -->
+<style>
+#preview{overflow:auto;padding:calc(1rem + var(--haut)) 1.2rem calc(1.2rem + var(--bas))}
+#preview .col{margin:auto;width:100%;max-width:24rem;display:flex;flex-direction:column;gap:.7rem}
+#pv{width:min(100%,calc(44vh * .75));aspect-ratio:3/4;border-radius:14px;background:var(--papier-2);display:block;margin:0 auto}
+#eyes{width:100%;aspect-ratio:4/1;border-radius:10px;background:var(--papier-2);display:block}
+.cap{font-size:.8rem;color:var(--gris);margin:-.35rem 0 0;text-align:center}
+#pvStatus{margin:.2rem 0 .1rem;font-weight:600;text-align:center;min-height:3em;display:flex;align-items:center;justify-content:center;text-wrap:balance}
+#pvStatus.ok{color:var(--ok)}
+</style>
+<section id="preview" class="screen" hidden>
+  <div class="col">
+    <canvas id="pv" width="360" height="480" aria-label="Aperçu de la caméra"></canvas>
+    <canvas id="eyes" width="720" height="180" aria-label="Gros plan sur les yeux"></canvas>
+    <p class="cap">Gros plan : les cercles doivent coller à tes iris.</p>
+    <p id="pvStatus" role="status">Je cherche ton visage…</p>
+    <button id="btnCalib" class="primary" disabled>Calibrer · 25 secondes</button>
+    <button id="btnCam" class="quiet" hidden>Changer de caméra</button>
+    <p class="fine" style="margin-top:.2rem">13 points vont apparaître un à un. Fixe chacun jusqu'à ce qu'il parte.</p>
+  </div>
+</section>
+
+<!-- 3. Calibration -->
+<style>
+#calib{background:var(--papier)}
+#dot{position:absolute;left:0;top:0;width:0;height:0;transition:transform .38s cubic-bezier(.3,.7,.2,1);will-change:transform}
+#dot::before{content:"";position:absolute;left:-7px;top:-7px;width:14px;height:14px;border-radius:50%;background:var(--encre)}
+#dot::after{content:"";position:absolute;left:-30px;top:-30px;width:60px;height:60px;border-radius:50%;
+  border:3px solid var(--regard);transform:scale(1);opacity:.9}
+#dot.go::after{animation:serre var(--duree,1.5s) linear forwards}
+@keyframes serre{from{transform:scale(1);opacity:.9}to{transform:scale(.2);opacity:1}}
+#calibInfo{position:absolute;left:0;right:0;bottom:calc(18% + var(--bas));text-align:center;color:var(--gris);font-size:.95rem;padding:0 1.5rem;pointer-events:none}
+#calibInfo b{display:block;color:var(--encre);font-weight:600;min-height:1.5em}
+#calibCount{font-size:.85rem;opacity:.7;font-variant-numeric:tabular-nums}
+#calibFail{position:absolute;inset:0;display:flex;flex-direction:column;justify-content:center;gap:1rem;padding:2rem 1.6rem;max-width:26rem;margin:auto;text-align:center}
+#calibFail h2{font:600 1.6rem/1.2 var(--serif);margin:0}
+</style>
+<section id="calib" class="screen" hidden>
+  <div id="dot" aria-hidden="true"></div>
+  <div id="calibInfo"><b id="calibMsg"></b><span id="calibCount"></span></div>
+  <div id="calibFail" hidden>
+    <h2>Calibration à refaire</h2>
+    <p id="calibFailMsg" style="margin:0;color:var(--gris)"></p>
+    <button id="btnRetry" class="primary">Recommencer</button>
+    <button id="btnBack" class="quiet">Revoir l'aperçu caméra</button>
+  </div>
+</section>
+
+<!-- 4. En direct : point, zones, carte de précision -->
+<style>
+#stage{position:absolute;inset:0;width:100%;height:100%;touch-action:none}
+#chip{position:absolute;left:.7rem;right:.7rem;top:calc(.7rem + var(--haut));margin-inline:auto;width:fit-content;max-width:25rem;
+  background:rgba(241,236,223,.92);border:1px solid var(--filet);border-radius:14px;padding:.5rem .9rem;
+  text-align:center;font-size:.9rem;line-height:1.35;backdrop-filter:blur(6px)}
+#chip strong{font:600 1.25rem/1.2 var(--serif);display:block}
+#chip small{color:var(--gris)}
+#gridCtl{display:flex;align-items:center;gap:.5rem;justify-content:center}
+#gridCtl button{appearance:none;border:1px solid var(--filet);background:transparent;border-radius:50%;width:2.6rem;height:2.6rem;font-size:1.3rem;line-height:1}
+#gridCtl output{min-width:4.2rem;font:600 1.15rem/1 var(--serif)}
+#chip.bas{top:9.5vh}
+#live.carte #stage{z-index:3;pointer-events:none}
+#carte{font-size:.82rem}
+#carte strong{font-size:1.1rem}
+#stats{margin:.25rem 0 0;font-variant-numeric:tabular-nums;line-height:1.45}
+#stats div+div{color:var(--gris)}
+#banner{position:absolute;left:.8rem;right:.8rem;bottom:calc(5.2rem + var(--bas));background:var(--encre);color:var(--papier);
+  border-radius:14px;padding:.8rem 1rem;display:flex;gap:.8rem;align-items:center;justify-content:space-between;font-size:.92rem}
+#banner button{appearance:none;border:0;border-radius:999px;background:var(--papier);color:var(--encre);padding:.5rem .9rem;font-weight:600;white-space:nowrap}
+#bar{position:absolute;left:0;right:0;bottom:0;height:calc(4.2rem + var(--bas));padding:.55rem .7rem calc(.55rem + var(--bas));
+  display:flex;gap:.5rem;align-items:stretch;background:var(--papier);border-top:1px solid var(--filet)}
+#bar .seg{flex:1;display:flex;border:1px solid var(--filet);border-radius:999px;overflow:hidden}
+#bar .seg button{flex:1;appearance:none;border:0;background:transparent;font-weight:600;font-size:.95rem;padding:0 .3rem}
+#bar .seg button[aria-pressed="true"]{background:var(--encre);color:var(--papier)}
+#btnRecal{appearance:none;border:1px solid var(--filet);border-radius:999px;background:transparent;padding:0 1rem;font-size:.95rem;white-space:nowrap}
+</style>
+<section id="live" class="screen" hidden>
+  <canvas id="stage"></canvas>
+  <div id="chip">
+    <div id="chipPoint"><strong id="errMain">—</strong><small id="errSub"></small></div>
+    <div id="chipZones" hidden>
+      <div id="gridCtl">
+        <button id="gridLess" aria-label="Moins de cases">−</button>
+        <output id="gridLabel">3 × 4</output>
+        <button id="gridMore" aria-label="Plus de cases">+</button>
+      </div>
+      <small id="zonesSub">Regarde une case pour l'allumer.</small>
+    </div>
+    <div id="carte" hidden>
+      <strong>Carte de précision</strong>
+      <small>Chaque trait va d'une cible à l'endroit où le modèle l'aurait placée.</small>
+      <div id="stats"></div>
+    </div>
+  </div>
+  <div id="banner" hidden><span id="bannerMsg"></span><button id="bannerBtn">Recalibrer</button></div>
+  <nav id="bar">
+    <div class="seg" role="group" aria-label="Affichage">
+      <button data-mode="point" aria-pressed="true">Point</button>
+      <button data-mode="zones" aria-pressed="false">Zones</button>
+      <button data-mode="carte" aria-pressed="false">Carte</button>
+    </div>
+    <button id="btnRecal">Recalibrer</button>
+  </nav>
+</section>
+
+<script type="module" src="./app.js"></script>
+</body>
+</html>

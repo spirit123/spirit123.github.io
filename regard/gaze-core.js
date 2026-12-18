@@ -1,0 +1,388 @@
+// gaze-core.js — le calcul du regard, sans DOM ni caméra.
+// Partagé tel quel par la page (app.js) et par les tests (Node).
+//
+// Chaîne : repères du visage (MediaPipe, 478 points)
+//          -> mesures par image (position de l'iris dans l'œil, paupières, pose de tête)
+//          -> régression ridge apprise à la calibration
+//          -> point à l'écran, puis filtre de fixation.
+
+// ---------------------------------------------------------------------------
+// Repères utilisés (numérotation MediaPipe Face Landmarker).
+// « R » et « L » désignent l'œil droit et l'œil gauche de la personne.
+// ---------------------------------------------------------------------------
+export const LM = {
+  R_OUT: 33, R_IN: 133, R_UP: [159, 158, 160], R_LO: [145, 144, 153],
+  R_IRIS: 468, R_RING: [469, 470, 471, 472],
+  L_IN: 362, L_OUT: 263, L_UP: [386, 385, 387], L_LO: [374, 373, 380],
+  L_IRIS: 473, L_RING: [474, 475, 476, 477],
+  SIDE_R: 234, SIDE_L: 454, TOP: 10, CHIN: 152,
+};
+
+export const N_LANDMARKS = 478;
+
+export const FEATURE_NAMES = [
+  'hR', 'hL', 'vR', 'vL', 'upR', 'upL', 'loR', 'loL', // yeux et paupières
+  'yaw', 'pitch', 'roll', 'cx', 'cy', 'sc',           // pose et position de la tête
+];
+
+// Échelles fixes : elles ramènent chaque mesure à un ordre de grandeur proche de 1
+// pour un regard qui parcourt l'écran. Fixes (et non calculées sur les données) pour
+// qu'une mesure presque constante pendant la calibration ne soit pas amplifiée.
+const SCALE = [12, 12, 12, 12, 12, 12, 12, 12, 4, 4, 4, 4, 4, 8];
+
+export const FEATURE_SETS = {
+  yeux: [0, 1, 2, 3, 4, 5, 6, 7],
+  'yeux+tête': [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+};
+
+const LAMBDAS = [0.003, 0.01, 0.03, 0.1, 0.3, 1];
+
+// ---------------------------------------------------------------------------
+// Mesures par image
+// ---------------------------------------------------------------------------
+function eyeMeasure(c1, c2, up, lo, iris) {
+  // a = coin de l'œil côté gauche de l'image, b = coin côté droit
+  let a = c1, b = c2;
+  if (a[0] > b[0]) { a = c2; b = c1; }
+  const dx = b[0] - a[0], dy = b[1] - a[1];
+  const w = Math.hypot(dx, dy);
+  if (!(w > 6)) return null; // œil trop petit dans l'image pour mesurer quoi que ce soit
+  const ex = dx / w, ey = dy / w;   // axe de l'œil
+  const nx = -ey, ny = ex;          // sa normale, vers le bas de l'image
+  const along = (p) => ((p[0] - a[0]) * ex + (p[1] - a[1]) * ey) / w;
+  const across = (p) => ((p[0] - a[0]) * nx + (p[1] - a[1]) * ny) / w;
+  return { h: along(iris) - 0.5, v: across(iris), up: across(up), lo: across(lo), w, a, b, iris };
+}
+
+/**
+ * Transforme les 478 repères d'une image en mesures pour la régression.
+ * @param lm  tableau de {x, y, z} normalisés (sortie MediaPipe)
+ * @param W,H taille de l'image caméra en pixels
+ * @returns null si le visage est inexploitable, sinon
+ *          { f: Float64Array(14), open, eyeW, eyes: [droit, gauche] }
+ */
+export function extractFeatures(lm, W, H) {
+  if (!lm || lm.length < N_LANDMARKS) return null;
+  const p2 = (i) => [lm[i].x * W, lm[i].y * H];
+  const p3 = (i) => [lm[i].x * W, lm[i].y * H, lm[i].z * W];
+  const mean2 = (ids) => {
+    let x = 0, y = 0;
+    for (const i of ids) { x += lm[i].x * W; y += lm[i].y * H; }
+    return [x / ids.length, y / ids.length];
+  };
+  const irisCentre = (c, ring) => {
+    const r = mean2(ring), q = p2(c);
+    return [(q[0] + r[0]) / 2, (q[1] + r[1]) / 2];
+  };
+
+  let iR = irisCentre(LM.R_IRIS, LM.R_RING);
+  let iL = irisCentre(LM.L_IRIS, LM.L_RING);
+  const rA = p2(LM.R_OUT), rB = p2(LM.R_IN), lA = p2(LM.L_IN), lB = p2(LM.L_OUT);
+  const mR = [(rA[0] + rB[0]) / 2, (rA[1] + rB[1]) / 2];
+  const mL = [(lA[0] + lB[0]) / 2, (lA[1] + lB[1]) / 2];
+  // Chaque iris va avec l'œil le plus proche, quelle que soit la convention gauche/droite.
+  const d = (p, q) => Math.hypot(p[0] - q[0], p[1] - q[1]);
+  if (d(iR, mR) + d(iL, mL) > d(iR, mL) + d(iL, mR)) { const t = iR; iR = iL; iL = t; }
+
+  const eR = eyeMeasure(rA, rB, mean2(LM.R_UP), mean2(LM.R_LO), iR);
+  const eL = eyeMeasure(lA, lB, mean2(LM.L_UP), mean2(LM.L_LO), iL);
+  if (!eR || !eL) return null;
+
+  // Repère de la tête, à partir de quatre points du contour du visage (en 3D).
+  let X = sub3(p3(LM.SIDE_L), p3(LM.SIDE_R));
+  if (X[0] < 0) X = [-X[0], -X[1], -X[2]];
+  let Yt = sub3(p3(LM.CHIN), p3(LM.TOP));
+  if (Yt[1] < 0) Yt = [-Yt[0], -Yt[1], -Yt[2]];
+  X = norm3(X);
+  const Z = norm3(cross3(X, Yt));
+  const Y = cross3(Z, X);
+  const yaw = Math.atan2(X[2], X[0]);
+  const pitch = Math.atan2(Y[2], Y[1]);
+  const roll = Math.atan2(X[1], X[0]);
+
+  const cx = ((mR[0] + mL[0]) / 2 - W / 2) / W;
+  const cy = ((mR[1] + mL[1]) / 2 - H / 2) / W;
+  const sc = d(mR, mL) / W;
+
+  const raw = [eR.h, eL.h, eR.v, eL.v, eR.up, eL.up, eR.lo, eL.lo, yaw, pitch, roll, cx, cy, sc];
+  const f = new Float64Array(raw.length);
+  for (let i = 0; i < raw.length; i++) {
+    if (!Number.isFinite(raw[i])) return null;
+    f[i] = raw[i] * SCALE[i];
+  }
+  const open = ((eR.lo - eR.up) + (eL.lo - eL.up)) / 2;
+  return { f, open, eyeW: (eR.w + eL.w) / 2, eyes: [eR, eL] };
+}
+
+function sub3(a, b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; }
+function cross3(a, b) {
+  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+}
+function norm3(a) { const n = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / n, a[1] / n, a[2] / n]; }
+
+// ---------------------------------------------------------------------------
+// Clignements : on suit l'ouverture habituelle des yeux et on écarte les images
+// où elle s'effondre.
+// ---------------------------------------------------------------------------
+export class BlinkGate {
+  constructor() { this.base = 0; this.hold = 0; }
+  /** @returns true si les yeux sont assez ouverts pour mesurer */
+  update(open) {
+    if (!(open > 0)) { this.hold = 3; return false; }
+    if (!this.base) this.base = open;
+    this.base += (open - this.base) * (open > this.base ? 0.2 : 0.005);
+    // Seuil bas : regarder vers le bas referme déjà bien les paupières, sans être un clignement.
+    if (open < 0.3 * this.base) { this.hold = 3; return false; }
+    // Les quelques images où l'œil se rouvre sont écartées aussi.
+    if (this.hold > 0) { this.hold--; return false; }
+    return true;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Régression ridge
+// ---------------------------------------------------------------------------
+function median(arr) {
+  const a = Array.from(arr).sort((x, y) => x - y);
+  const n = a.length;
+  if (!n) return NaN;
+  return n % 2 ? a[(n - 1) / 2] : (a[n / 2 - 1] + a[n / 2]) / 2;
+}
+
+// Résout A·X = B pour A symétrique définie positive (Cholesky). A : d×d, B : d×m.
+function solveSPD(A, B) {
+  const d = A.length, m = B[0].length;
+  const Lc = A.map((r) => r.slice());
+  for (let j = 0; j < d; j++) {
+    let s = Lc[j][j];
+    for (let k = 0; k < j; k++) s -= Lc[j][k] * Lc[j][k];
+    if (!(s > 1e-12)) s = 1e-12;
+    const dj = Math.sqrt(s);
+    Lc[j][j] = dj;
+    for (let i = j + 1; i < d; i++) {
+      let t = Lc[i][j];
+      for (let k = 0; k < j; k++) t -= Lc[i][k] * Lc[j][k];
+      Lc[i][j] = t / dj;
+    }
+  }
+  const X = B.map((r) => r.slice());
+  for (let c = 0; c < m; c++) {
+    for (let i = 0; i < d; i++) {
+      let t = X[i][c];
+      for (let k = 0; k < i; k++) t -= Lc[i][k] * X[k][c];
+      X[i][c] = t / Lc[i][i];
+    }
+    for (let i = d - 1; i >= 0; i--) {
+      let t = X[i][c];
+      for (let k = i + 1; k < d; k++) t -= Lc[k][i] * X[k][c];
+      X[i][c] = t / Lc[i][i];
+    }
+  }
+  return X;
+}
+
+/**
+ * @param samples [{f, x, y}]  f : mesures, (x, y) : cible à l'écran en px
+ * @param sel     indices des mesures retenues
+ * @param lambda  régularisation
+ */
+export function fitRidge(samples, sel, lambda) {
+  const n = samples.length, d = sel.length;
+  const mu = new Float64Array(d);
+  let mx = 0, my = 0;
+  for (const s of samples) {
+    for (let j = 0; j < d; j++) mu[j] += s.f[sel[j]];
+    mx += s.x; my += s.y;
+  }
+  for (let j = 0; j < d; j++) mu[j] /= n;
+  mx /= n; my /= n;
+  const A = Array.from({ length: d }, () => new Array(d).fill(0));
+  const B = Array.from({ length: d }, () => [0, 0]);
+  const v = new Float64Array(d);
+  for (const s of samples) {
+    for (let j = 0; j < d; j++) v[j] = s.f[sel[j]] - mu[j];
+    const yx = s.x - mx, yy = s.y - my;
+    for (let j = 0; j < d; j++) {
+      const vj = v[j];
+      B[j][0] += vj * yx; B[j][1] += vj * yy;
+      const Aj = A[j];
+      for (let k = 0; k <= j; k++) Aj[k] += vj * v[k];
+    }
+  }
+  for (let j = 0; j < d; j++) {
+    for (let k = 0; k <= j; k++) { A[j][k] /= n; A[k][j] = A[j][k]; }
+    A[j][j] += lambda;
+    B[j][0] /= n; B[j][1] /= n;
+  }
+  const Wm = solveSPD(A, B);
+  return { sel: sel.slice(), mu, mean: [mx, my], wx: Wm.map((r) => r[0]), wy: Wm.map((r) => r[1]) };
+}
+
+export function predict(model, f) {
+  let x = model.mean[0], y = model.mean[1];
+  const { sel, mu, wx, wy } = model;
+  for (let j = 0; j < sel.length; j++) {
+    const v = f[sel[j]] - mu[j];
+    x += wx[j] * v; y += wy[j] * v;
+  }
+  return [x, y];
+}
+
+// ---------------------------------------------------------------------------
+// Calibration : nettoyage, choix du modèle par validation croisée, estimation
+// de la précision.
+// ---------------------------------------------------------------------------
+function cleanTarget(rows) {
+  // Écarte les images où l'iris est loin de sa position médiane pour cette cible
+  // (œil encore en route, clignement partiel).
+  if (rows.length < 4) return rows;
+  const keep = new Array(rows.length).fill(true);
+  for (const j of [0, 1, 2, 3]) {
+    const med = median(rows.map((r) => r.f[j]));
+    const mad = median(rows.map((r) => Math.abs(r.f[j] - med)));
+    const tol = Math.max(3.5 * 1.4826 * mad, 0.02);
+    rows.forEach((r, i) => { if (Math.abs(r.f[j] - med) > tol) keep[i] = false; });
+  }
+  return rows.filter((_, i) => keep[i]);
+}
+
+function groupByTarget(samples) {
+  const map = new Map();
+  for (const s of samples) {
+    if (!map.has(s.g)) map.set(s.g, []);
+    map.get(s.g).push(s);
+  }
+  return map;
+}
+
+function looError(groups, sel, lambda) {
+  // Une cible entière est mise de côté à chaque tour, puis prédite par les autres.
+  const per = [];
+  for (const [g, held] of groups) {
+    const train = [];
+    for (const [g2, rows] of groups) if (g2 !== g) for (const r of rows) train.push(r);
+    const m = fitRidge(train, sel, lambda);
+    const px = median(held.map((r) => predict(m, r.f)[0]));
+    const py = median(held.map((r) => predict(m, r.f)[1]));
+    per.push({ g, x: held[0].x, y: held[0].y, px, py, err: Math.hypot(px - held[0].x, py - held[0].y) });
+  }
+  const mean = per.reduce((a, p) => a + p.err, 0) / per.length;
+  return { mean, per };
+}
+
+/**
+ * @param samples [{f, x, y, g}]  g : numéro de la cible
+ * @returns { ok, reason?, model, setName, lambda, cvErr, perTarget, jitter, nTargets, nSamples }
+ */
+export function calibrate(samples, { minPerTarget = 6, minTargets = 7 } = {}) {
+  const raw = groupByTarget(samples);
+  const groups = new Map();
+  for (const [g, rows] of raw) {
+    const kept = cleanTarget(rows);
+    if (kept.length >= minPerTarget) groups.set(g, kept);
+  }
+  if (groups.size < minTargets) {
+    return { ok: false, reason: 'cibles', nTargets: groups.size };
+  }
+  const all = [];
+  for (const rows of groups.values()) for (const r of rows) all.push(r);
+
+  const best = {};
+  for (const [name, sel] of Object.entries(FEATURE_SETS)) {
+    for (const lambda of LAMBDAS) {
+      const cv = looError(groups, sel, lambda);
+      if (!best[name] || cv.mean < best[name].cv.mean) best[name] = { name, sel, lambda, cv };
+    }
+  }
+  // La pose de tête n'entre que si elle apporte un gain net : rien dans une
+  // calibration tête immobile ne permet de vérifier qu'elle aidera quand on bouge.
+  let pick = best.yeux;
+  if (best['yeux+tête'].cv.mean < 0.9 * best.yeux.cv.mean) pick = best['yeux+tête'];
+
+  const model = fitRidge(all, pick.sel, pick.lambda);
+
+  // Tremblement : dispersion des prédictions image par image autour d'une même cible.
+  const spreads = [];
+  for (const rows of groups.values()) {
+    const ps = rows.map((r) => predict(model, r.f));
+    const cx = ps.reduce((a, p) => a + p[0], 0) / ps.length;
+    const cy = ps.reduce((a, p) => a + p[1], 0) / ps.length;
+    spreads.push(Math.sqrt(ps.reduce((a, p) => a + (p[0] - cx) ** 2 + (p[1] - cy) ** 2, 0) / ps.length));
+  }
+
+  return {
+    ok: true, model, setName: pick.name, lambda: pick.lambda,
+    cvErr: pick.cv.mean, perTarget: pick.cv.per, jitter: median(spreads),
+    nTargets: groups.size, nSamples: all.length,
+    alt: { yeux: best.yeux.cv.mean, 'yeux+tête': best['yeux+tête'].cv.mean },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Filtre de fixation : stable tant que le regard reste posé, saut franc quand
+// il part ailleurs.
+// ---------------------------------------------------------------------------
+export class FixationFilter {
+  /**
+   * @param radius rayon (px) en dessous duquel un écart est traité comme du bruit
+   * @param tau    constante de temps du lissage pendant une fixation (s)
+   * @param jumpN  nombre d'images consécutives hors du rayon pour valider un saut
+   */
+  constructor({ radius = 80, tau = 0.18, jumpN = 3 } = {}) {
+    this.radius = radius; this.tau = tau; this.jumpN = jumpN;
+    this.reset();
+  }
+  reset() { this.x = NaN; this.y = NaN; this.t = 0; this.out = []; }
+  push(x, y, tSec) {
+    if (Number.isNaN(this.x)) { this.x = x; this.y = y; this.t = tSec; return [x, y]; }
+    const dt = Math.min(Math.max(tSec - this.t, 0.001), 0.25);
+    this.t = tSec;
+    if (Math.hypot(x - this.x, y - this.y) <= this.radius) {
+      this.out.length = 0;
+      const a = 1 - Math.exp(-dt / this.tau);
+      this.x += a * (x - this.x); this.y += a * (y - this.y);
+    } else {
+      this.out.push([x, y]);
+      if (this.out.length >= this.jumpN) {
+        this.x = median(this.out.map((p) => p[0]));
+        this.y = median(this.out.map((p) => p[1]));
+        this.out.length = 0;
+      }
+    }
+    return [this.x, this.y];
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Zones : case regardée, avec une marge pour ne pas clignoter sur les frontières.
+// ---------------------------------------------------------------------------
+export function pickZone(prev, x, y, cols, rows, W, H, margin = 0.14) {
+  const cw = W / cols, ch = H / rows;
+  const c = Math.min(cols - 1, Math.max(0, Math.floor(x / cw)));
+  const r = Math.min(rows - 1, Math.max(0, Math.floor(y / ch)));
+  const z = r * cols + c;
+  if (prev == null || prev < 0 || prev >= cols * rows || z === prev) return z;
+  // On ne quitte la case précédente que si le point en est sorti nettement.
+  const pc = prev % cols, pr = Math.floor(prev / cols);
+  const mx = cw * margin, my = ch * margin;
+  const inside = x >= pc * cw - mx && x <= (pc + 1) * cw + mx && y >= pr * ch - my && y <= (pr + 1) * ch + my;
+  return inside ? prev : z;
+}
+
+/** Positions des 13 cibles de calibration, en fractions de l'écran, dans l'ordre de passage. */
+export const CALIB_TARGETS = [
+  [0.5, 0.5],
+  [0.08, 0.07], [0.92, 0.93], [0.92, 0.07], [0.08, 0.93],
+  [0.5, 0.07], [0.5, 0.93], [0.08, 0.5], [0.92, 0.5],
+  [0.29, 0.285], [0.71, 0.715], [0.71, 0.285], [0.29, 0.715],
+];
+
+/** Suggère une grille dont les cases font au moins ~2,6 fois l'erreur estimée. */
+export function suggestGrid(errPx, W, H) {
+  const cell = Math.max(errPx * 2.6, 40);
+  const cols = Math.min(6, Math.max(1, Math.floor(W / cell)));
+  const rows = Math.min(8, Math.max(1, Math.floor(H / cell)));
+  return { cols: Math.max(cols, 2), rows: Math.max(rows, 2) };
+}
+
+export { median };

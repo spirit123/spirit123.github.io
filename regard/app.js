@@ -4,12 +4,12 @@
 import {
   extractFeatures, calibrate, predict, FixationFilter, pickZone, BlinkGate,
   CALIB_TARGETS, suggestGrid, median, distanceCm,
-} from './gaze-core.js?v=9';
+} from './gaze-core.js?v=10';
 
 // Numéro de version de la page, affiché dans le coin de chaque écran. À chaque mise en ligne, ce nombre, version.json
 // et les « ?v= » des fichiers avancent ensemble (tests/core.test.mjs le vérifie) : une adresse neuve oblige le navigateur
 // à reprendre les fichiers au lieu de ressortir ceux qu'il avait gardés.
-const VERSION = 9;
+const VERSION = 10;
 
 const qs = new URLSearchParams(location.search);
 const SIM = qs.has('sim');                 // visage simulé, sans caméra (tests)
@@ -58,7 +58,11 @@ const S = {
   raw: null, // dernière sortie brute du suivi : repères, matrice de pose, expressions
   dist: 0,   // distance yeux-caméra lissée (cm)
   flip: false, // image de la caméra retournée de 180° avant l'analyse (téléphone tenu tête en bas)
+  flipBy: '',  // qui l'a décidé en dernier : 'capteur' (inclinaison du téléphone) ou 'lien' (la personne)
 };
+// Capteur d'inclinaison du téléphone (voir onTilt) : dernières valeurs, sens retenu, et choix manuel de la personne.
+const TILT = { beta: null, gamma: null, events: 0, cand: null, timer: 0, down: null, manual: false };
+let flipBusy = false;
 // Calibration en cours
 const C = { active: false, idx: -1, phase: '', t0: 0, tc: 0, n: 0, ring: false, lost: false, samples: [], pts: [], vw: 0, vh: 0 };
 // Séance : enchaînement des exercices. kind : 'calib' (13 points) ou 'seance' (points, poursuite, tête).
@@ -84,6 +88,7 @@ window.__regard = { S, C, G, SEQ, REC };
 function show(name) {
   S.screen = name;
   for (const k of ['home', 'preview', 'calib', 'live', 'mesures']) el[k].hidden = k !== name;
+  applyTilt(); // de retour sur l'accueil ou l'aperçu : on se remet dans le sens où le téléphone est tenu
 }
 
 // ---------------------------------------------------------------------------
@@ -116,7 +121,7 @@ function loadTracker() {
   if (trackerReady) return trackerReady;
   trackerReady = (async () => {
     if (SIM) {
-      const { SimFace } = await import('./sim.js?v=9');
+      const { SimFace } = await import('./sim.js?v=10');
       sim = new SimFace({ seed: 42, vw: innerWidth, vh: innerHeight, camY: -30 });
       S.delegate = 'simulation';
       return;
@@ -529,6 +534,8 @@ const EYES_FILE = `yeux-${CROP.w}x${CROP.h}-gris.bin`;
 function recStart(kind) {
   REC.kind = kind; REC.t0 = performance.now(); REC.startedAt = new Date().toISOString();
   REC.frames = []; REC.bsIdx = null; REC.flip = S.flip;
+  // Ce que disait le capteur d'inclinaison au départ : permet de vérifier après coup le sens dans lequel le téléphone était tenu.
+  REC.tilt = { by: S.flip ? S.flipBy : '', events: TILT.events, beta: TILT.beta === null ? null : Math.round(TILT.beta), gamma: TILT.gamma === null ? null : Math.round(TILT.gamma), down: TILT.down, manual: TILT.manual };
   REC.withEyes = kind === 'seance' && el.optYeux.checked && !SIM;
   REC.eyes = []; REC.skip = [0, 0, 0];
 }
@@ -606,6 +613,9 @@ function buildExport() {
       // Téléphone tenu tête en bas : l'image est analysée après un demi-tour (les repères restent dans l'image d'origine)
       // et la page est affichée après un demi-tour : x et y sont ceux de la personne, la caméra est du côté des grands y.
       flipped: REC.flip, pageRotated: REC.flip, cameraSide: REC.flip ? 'bas' : 'haut',
+      // Capteur d'inclinaison au début de l'enregistrement : by = qui a retourné la page ('capteur', 'lien' ou ''),
+      // beta/gamma en degrés (beta < 0 : haut du téléphone vers le bas), down = tête en bas d'après le capteur.
+      tilt: REC.tilt || null,
     },
     eyeImages: REC.eyes.length ? {
       file: EYES_FILE, width: CROP.w, height: CROP.h, count: REC.eyes.length / 2,
@@ -623,9 +633,12 @@ function buildExport() {
 function buildSummary() {
   const c = G.cal, px = (v) => `${Math.round(v)} px`, rg = (r, d = 1) => `${r[0].toFixed(d)}…${r[1].toFixed(d)}`;
   const n = recCounts();
+  const t = REC.tilt || {};
+  const sens = REC.flip ? ` · téléphone tête en bas (caméra en bas, ${t.by === 'capteur' ? 'détecté' : 'choisi'})`
+    : t.down ? ' · ATTENTION : téléphone tête en bas d\'après le capteur, page non retournée' : '';
   const out = [
     `Regard · résumé des mesures · v2 · page v${VERSION}`,
-    `écran ${C.vw}×${C.vh} px CSS · dpr ${window.devicePixelRatio} · caméra ${S.frameW}×${S.frameH} · ${Math.round(S.fps)} img/s · ${S.delegate}${REC.flip ? ' · téléphone tête en bas (caméra en bas)' : ''}`,
+    `écran ${C.vw}×${C.vh} px CSS · dpr ${window.devicePixelRatio} · caméra ${S.frameW}×${S.frameH} · ${Math.round(S.fps)} img/s · ${S.delegate}${sens}`,
     `images : points ${n[0]} · poursuite ${n[1]} · tête ${n[2]}`,
   ];
   if (c) out.push(`validation croisée : yeux ${px(c.alt.yeux)} · yeux+tête ${px(c.alt['yeux+tête'])} → « ${c.setName} », λ ${c.lambda} · largeur ${px(c.cvErrX)} · hauteur ${px(c.cvErrY)} · tremblement ${px(c.jitter)} · distance ≈ ${Math.round(G.dist)} cm`);
@@ -905,9 +918,13 @@ addEventListener('pagehide', stopCamera);
 // Version : la page affiche la sienne et se recharge quand une plus récente est en ligne
 // ---------------------------------------------------------------------------
 // Un onglet resté ouvert, ou rouvert par le navigateur depuis sa réserve, fait tourner l'ancienne page sans le dire.
-function showVersion(newer = 0) {
-  const text = newer ? `v${VERSION} · v${newer} en ligne : recharge la page` : `v${VERSION}`;
-  for (const s of document.querySelectorAll('.screen')) { s.dataset.ver = text; s.classList.toggle('perimee', !!newer); }
+// Le même coin dit aussi ce que voit le capteur d'inclinaison (« à l'endroit » ou « tête en bas ») : sur une capture
+// d'écran, on sait tout de suite quelle version tourne et si le téléphone donne son sens.
+let newerVersion = 0;
+function showVersion() {
+  const sens = TILT.down === null ? '' : TILT.down ? ' · tête en bas' : ' · à l\'endroit';
+  const text = newerVersion ? `v${VERSION} · v${newerVersion} en ligne : recharge la page` : `v${VERSION}${sens}`;
+  for (const s of document.querySelectorAll('.screen')) { s.dataset.ver = text; s.classList.toggle('perimee', !!newerVersion); }
 }
 let versionBusy = false;
 async function checkVersion() {
@@ -917,7 +934,8 @@ async function checkVersion() {
     const r = await fetch(`./version.json?t=${Date.now()}`, { cache: 'no-store' });
     const v = r.ok ? Number((await r.json()).version) : 0;
     if (v > VERSION) {
-      showVersion(v);
+      newerVersion = v;
+      showVersion();
       // Jamais pendant une calibration, une séance ou un résultat : on ne fait rien perdre.
       if (S.screen === 'home' || S.screen === 'preview') {
         let tried = '';
@@ -981,16 +999,23 @@ el.btnCam.addEventListener('click', async () => {
   el.btnCam.disabled = false;
 });
 
-$('btnFlip').addEventListener('click', async () => {
+// ---------------------------------------------------------------------------
+// Téléphone tenu tête en bas (caméra sous l'écran)
+// ---------------------------------------------------------------------------
+// Quand l'écran ne pivote pas, la caméra voit le visage à l'envers et le suivi, qui ne connaît que les visages
+// à l'endroit, se pose n'importe où (sur la bouche, par exemple). On analyse alors l'image après un demi-tour,
+// et la page fait un demi-tour elle aussi : pour la personne, tout reste à l'endroit.
+async function setFlip(on, by) {
+  if (flipBusy || on === S.flip) return;
+  flipBusy = true;
   const b = $('btnFlip');
   b.disabled = true;
-  S.flip = !S.flip;
+  S.flip = on; S.flipBy = by;
   blink = new BlinkGate(); S.dist = 0;
-  b.setAttribute('aria-pressed', String(S.flip));
-  b.textContent = S.flip ? 'Page retournée ✓ · caméra en bas · toucher pour annuler' : 'Téléphone tenu tête en bas ? Retourner la page';
-  // La page fait un demi-tour elle aussi : téléphone à l'envers, tout reste à l'endroit pour la personne.
-  document.body.classList.toggle('tete-en-bas', S.flip);
-  viewQuarter = S.flip ? 2 : 0; // sens attendu du visage dans l'image, en attendant que le suivi le retrouve
+  b.setAttribute('aria-pressed', String(on));
+  b.textContent = on ? 'Page retournée ✓ · caméra en bas · toucher pour annuler' : 'Téléphone tenu tête en bas ? Retourner la page';
+  document.body.classList.toggle('tete-en-bas', on);
+  viewQuarter = on ? 2 : 0; // sens attendu du visage dans l'image, en attendant que le suivi le retrouve
   // Le suivi garde en mémoire le visage qu'il croyait voir : on le relance pour qu'il reparte de zéro.
   if (landmarker && !SIM) {
     const old = landmarker; landmarker = null;
@@ -998,7 +1023,39 @@ $('btnFlip').addEventListener('click', async () => {
     try { await makeLandmarker(S.delegate === 'CPU' ? 'CPU' : 'GPU'); } catch (e) { el.pvStatus.textContent = explain(e); }
   }
   b.disabled = false;
-});
+  flipBusy = false;
+}
+// Le lien : choix de la personne. Il prend le pas sur le capteur jusqu'au prochain chargement de la page.
+$('btnFlip').addEventListener('click', () => { TILT.manual = true; setFlip(!S.flip, 'lien'); });
+
+// Le capteur d'inclinaison du téléphone dit dans quel sens il est tenu : la page se retourne alors toute seule.
+// beta (norme W3C) : 0 à plat, +90 debout haut de l'écran vers le haut, −90 debout haut de l'écran vers le bas.
+function onTilt(e) {
+  if (typeof e.beta !== 'number' || typeof e.gamma !== 'number') return;
+  TILT.events++; TILT.beta = e.beta; TILT.gamma = e.gamma;
+  const b = e.beta * Math.PI / 180, g = e.gamma * Math.PI / 180;
+  // Le « haut » (opposé de la pesanteur) vu dans le plan de l'écran : uy vers le haut du téléphone, ux vers sa droite.
+  const uy = Math.sin(b), ux = -Math.cos(b) * Math.sin(g);
+  // On ne tranche que téléphone redressé d'au moins 20° et tenu en hauteur (pas couché sur le côté) ; à plat, on ne change rien.
+  const down = Math.abs(uy) > 0.34 && Math.abs(uy) > Math.abs(ux) ? uy < 0 : null;
+  if (down === TILT.cand) return;
+  TILT.cand = down;
+  clearTimeout(TILT.timer);
+  if (down === null) return;
+  // Le sens doit tenir un instant (pas de bascule pendant le geste). Une minuterie, et non l'événement suivant :
+  // un téléphone parfaitement immobile n'envoie plus d'événements.
+  TILT.timer = setTimeout(() => { TILT.down = down; showVersion(); applyTilt(); }, 700);
+}
+function applyTilt() {
+  if (TILT.down === null || TILT.manual) return;
+  if (S.screen !== 'home' && S.screen !== 'preview') return; // jamais pendant une calibration, une séance ou un résultat
+  if (flipBusy) { setTimeout(applyTilt, 300); return; }
+  // Si le système a déjà tourné la page d'un demi-tour, l'image arrive à l'endroit : rien à faire.
+  const angle = (screen.orientation && screen.orientation.angle) || 0;
+  const want = TILT.down && angle !== 180;
+  if (want !== S.flip) setFlip(want, 'capteur');
+}
+addEventListener('deviceorientation', onTilt);
 el.btnCalib.addEventListener('click', () => startSession('calib'));
 el.btnSeance.addEventListener('click', () => startSession('seance'));
 el.btnRetry.addEventListener('click', () => startSession('calib'));

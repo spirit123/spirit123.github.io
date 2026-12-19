@@ -4,12 +4,12 @@
 import {
   extractFeatures, calibrate, calibrateQuick, predict, FixationFilter, pickZone, BlinkGate,
   CALIB_TARGETS, QUICK_TARGETS, suggestGrid, median, distanceCm, poseOf, poseChange, blendModel,
-} from './gaze-core.js?v=13';
+} from './gaze-core.js?v=14';
 
 // Numéro de version de la page, affiché dans le coin de chaque écran. À chaque mise en ligne, ce nombre, version.json
 // et les « ?v= » des fichiers avancent ensemble (tests/core.test.mjs le vérifie) : une adresse neuve oblige le navigateur
 // à reprendre les fichiers au lieu de ressortir ceux qu'il avait gardés.
-const VERSION = 13;
+const VERSION = 14;
 
 const qs = new URLSearchParams(location.search);
 const SIM = qs.has('sim');                 // visage simulé, sans caméra (tests)
@@ -125,7 +125,7 @@ function loadTracker() {
   if (trackerReady) return trackerReady;
   trackerReady = (async () => {
     if (SIM) {
-      const { SimFace } = await import('./sim.js?v=13');
+      const { SimFace } = await import('./sim.js?v=14');
       sim = new SimFace({ seed: 42, vw: innerWidth, vh: innerHeight, camY: -30 });
       window.__regard.sim = sim; // les tests déplacent la tête simulée
       S.delegate = 'simulation';
@@ -1007,9 +1007,10 @@ function showVersion() {
   const text = newerVersion ? `v${VERSION} · v${newerVersion} en ligne : recharge la page` : `v${VERSION}${sens}`;
   for (const s of document.querySelectorAll('.screen')) { s.dataset.ver = text; s.classList.toggle('perimee', !!newerVersion); }
 }
-let versionBusy = false;
+let versionBusy = false, versionAgain = false;
 async function checkVersion() {
-  if (versionBusy) return;
+  // Une vérification déjà en route a pu partir avant une mise en ligne : on en refait une derrière elle.
+  if (versionBusy) { versionAgain = true; return; }
   versionBusy = true;
   try {
     const r = await fetch(`./version.json?t=${Date.now()}`, { cache: 'no-store' });
@@ -1031,6 +1032,7 @@ async function checkVersion() {
     }
   } catch { /* hors ligne, ou fichier absent : on continue avec la version chargée */ }
   versionBusy = false;
+  if (versionAgain) { versionAgain = false; checkVersion(); }
 }
 showVersion();
 checkVersion();

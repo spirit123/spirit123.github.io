@@ -4,12 +4,13 @@
 import {
   extractFeatures, calibrate, calibrateQuick, predict, FixationFilter, pickZone, BlinkGate,
   CALIB_TARGETS, QUICK_TARGETS, suggestGrid, median, distanceCm, poseOf, poseChange, blendModel,
-} from './gaze-core.js?v=14';
+  PURSUIT_LAG, N_DIRECT,
+} from './gaze-core.js?v=15';
 
 // Numéro de version de la page, affiché dans le coin de chaque écran. À chaque mise en ligne, ce nombre, version.json
 // et les « ?v= » des fichiers avancent ensemble (tests/core.test.mjs le vérifie) : une adresse neuve oblige le navigateur
 // à reprendre les fichiers au lieu de ressortir ceux qu'il avait gardés.
-const VERSION = 14;
+const VERSION = 15;
 
 const qs = new URLSearchParams(location.search);
 const SIM = qs.has('sim');                 // visage simulé, sans caméra (tests)
@@ -64,8 +65,10 @@ const S = {
 const TILT = { beta: null, gamma: null, events: 0, cand: null, timer: 0, down: null, side: '', manual: false };
 let flipBusy = false;
 // Calibration en cours
-const C = { active: false, idx: -1, phase: '', t0: 0, tc: 0, n: 0, ring: false, lost: false, samples: [], pts: [], vw: 0, vh: 0 };
-// Séance : enchaînement des exercices. kind : 'calib' (13 points) ou 'seance' (points, poursuite, tête).
+// samples : images des points fixes ; pursuit : images du point mobile, avec la position du point au moment où l'œil la voyait.
+const C = { active: false, idx: -1, phase: '', t0: 0, tc: 0, n: 0, ring: false, lost: false, samples: [], pursuit: [], pts: [], vw: 0, vh: 0 };
+// Séance : enchaînement des exercices. kind : 'calib' (13 points, puis point mobile), 'seance' (les mêmes, puis la tête,
+// le tout enregistré) ou 'rapide' (5 points).
 const SEQ = { kind: 'calib', stage: 'idle', run: 0 };
 const P = { t0: 0, lead: 1000, dur: 20000, cx: 0, cy: 0, ax: 0, ay: 0 }; // poursuite : le point parcourt l'écran
 const WG = { t0: 0, dur: 8000 };                                         // tête : le point reste au centre
@@ -125,7 +128,7 @@ function loadTracker() {
   if (trackerReady) return trackerReady;
   trackerReady = (async () => {
     if (SIM) {
-      const { SimFace } = await import('./sim.js?v=14');
+      const { SimFace } = await import('./sim.js?v=15');
       sim = new SimFace({ seed: 42, vw: innerWidth, vh: innerHeight, camY: -30 });
       window.__regard.sim = sim; // les tests déplacent la tête simulée
       S.delegate = 'simulation';
@@ -209,7 +212,7 @@ function simGaze(now) {
     if (C.idx > 0 && now - C.t0 < 250) return C.pts[C.idx - 1];
     return C.pts[C.idx];
   }
-  if (S.screen === 'calib' && SEQ.stage === 'pursuit') return pursuitPos(now - 120); // l'œil suit avec un léger retard
+  if (S.screen === 'calib' && SEQ.stage === 'pursuit') return pursuitPos(now - PURSUIT_LAG); // l'œil suit avec un léger retard
   if (S.screen === 'calib') return [C.vw / 2 || innerWidth / 2, C.vh / 2 || innerHeight / 2];
   // Page retournée : le doigt est repéré sur l'écran physique, les cibles dans la page.
   return S.flip ? [innerWidth - pointer.x, innerHeight - pointer.y] : [pointer.x, pointer.y];
@@ -265,6 +268,7 @@ function onFrame(lm, W, H, now) {
   else if (S.screen === 'calib') {
     const before = C.active ? C.idx : -1;   // cible en cours avant que la calibration n'avance
     recordFrame(m, now, calibStep(m, now), before);
+    pursuitStep(m, now);
   }
   else if (S.screen === 'live') liveStep(m, now);
 }
@@ -387,7 +391,7 @@ async function startSession(kind) {
   C.vw = innerWidth; C.vh = innerHeight;
   // Recalibration courte : le centre et les quatre coins, soit les premières cibles de la liste.
   C.pts = CALIB_TARGETS.slice(0, kind === 'rapide' ? QUICK_TARGETS : CALIB_TARGETS.length).map(([fx, fy]) => [Math.round(fx * C.vw), Math.round(fy * C.vh)]);
-  C.samples = []; C.idx = -1; C.lost = false;
+  C.samples = []; C.pursuit = []; C.idx = -1; C.lost = false;
   blink = new BlinkGate();
   recStart(kind);
   if (kind === 'seance' && !(await card(run, '1 SUR 3', 'Fixe chaque point jusqu\'à ce qu\'il parte.', 2800))) return;
@@ -444,9 +448,14 @@ function calibStep(m, now) {
 
 async function afterPoints() {
   const run = SEQ.run;
-  if (SEQ.kind !== 'seance') { SEQ.stage = 'idle'; finishCalibration(); return; }
-  if (!(await card(run, '2 SUR 3', 'Suis le point des yeux, sans bouger la tête.', 3200))) return;
-  // Poursuite : le point part du centre et parcourt tout l'écran en 20 secondes.
+  if (SEQ.kind === 'rapide') { SEQ.stage = 'idle'; finishCalibration(); return; }
+  const seance = SEQ.kind === 'seance';
+  // Points ratés (yeux mal vus) : inutile de faire suivre le point mobile, on le dit tout de suite.
+  // La séance, elle, continue : elle sert d'abord à enregistrer.
+  if (!seance && !calibrate(C.samples).ok) { SEQ.stage = 'idle'; finishCalibration(); return; }
+  if (!(await card(run, seance ? '2 SUR 3' : '2 SUR 2', 'Suis le point des yeux, sans bouger la tête.', seance ? 3200 : 2600))) return;
+  // Point mobile : il part du centre et parcourt tout l'écran en 20 secondes. Le modèle apprend aussi sur lui :
+  // treize points donnent treize positions du regard, le point mobile en donne des centaines.
   [P.cx, P.cy] = centre(); P.ax = 0.42 * C.vw; P.ay = 0.43 * C.vh;
   el.dot.classList.remove('go'); el.dot.classList.add('libre');
   el.calibMsg.textContent = ''; el.calibCount.textContent = 'Suis le point';
@@ -459,6 +468,15 @@ async function afterPoints() {
 function pursuitPos(now) {
   const t = clamp(now - P.t0, 0, P.dur) / 1000, w = 2 * Math.PI / (P.dur / 1000);
   return [P.cx + P.ax * Math.sin(3 * w * t), P.cy + P.ay * Math.sin(2 * w * t)];
+}
+
+/** Garde l'image pour le modèle pendant le point mobile : la cible est l'endroit où était le point PURSUIT_LAG ms plus tôt. */
+function pursuitStep(m, now) {
+  if (SEQ.stage !== 'pursuit' || !m || !S.eyesOpen) return;
+  // Ni le départ (l'œil accroche le point), ni la toute fin.
+  if (now <= P.t0 + 600 || now >= P.t0 + P.dur - 100) return;
+  const [x, y] = pursuitPos(now - PURSUIT_LAG);
+  C.pursuit.push({ f: m.f, x, y });
 }
 
 async function endPursuit() {
@@ -474,7 +492,10 @@ async function endPursuit() {
 function sessionTick(now) {
   if (SEQ.stage === 'pursuit') {
     moveDot(pursuitPos(now));
-    if (now - P.t0 >= P.dur) { SEQ.stage = 'card'; endPursuit(); }
+    if (now - P.t0 >= P.dur) {
+      if (SEQ.kind === 'seance') { SEQ.stage = 'card'; endPursuit(); }
+      else { SEQ.stage = 'idle'; el.dot.classList.remove('libre'); finishCalibration(); }
+    }
   } else if (SEQ.stage === 'wiggle') {
     if (now - WG.t0 >= WG.dur) { SEQ.stage = 'idle'; el.dot.classList.remove('libre'); finishCalibration(); }
   } else if (SEQ.stage === 'points' && C.active && S.lastFrameAt && now - S.lastFrameAt > 2500) {
@@ -498,7 +519,7 @@ function headSpread(samples) {
 
 function finishCalibration() {
   const seance = SEQ.kind === 'seance', quick = SEQ.kind === 'rapide';
-  let res = quick ? calibrateQuick(C.samples) : calibrate(C.samples);
+  let res = quick ? calibrateQuick(C.samples) : calibrate(C.samples, { pursuit: C.pursuit });
   // Recalibration courte : pas de cible à mettre de côté pour juger le résultat, donc deux contrôles grossiers.
   // Le modèle appris sur les seuls coins doit retrouver à peu près le centre, et le modèle complet ses propres cibles.
   // Sinon le regard n'a pas suivi les points (ou n'a pas bougé) : mieux vaut recommencer que montrer un point faux.
@@ -655,7 +676,7 @@ function recordFrame(m, now, kept, before) {
   REC.frames.push([
     Math.round(now - REC.t0), ex, g, Math.round(pos[0] * 10) / 10, Math.round(pos[1] * 10) / 10,
     kept ? 1 : 0, m && S.eyesOpen ? 1 : 0,
-    m ? Array.from(m.f, (v) => Math.round(v * 1000)) : null, L, M, B, Y,
+    m ? Array.from(m.f.subarray(0, N_DIRECT), (v) => Math.round(v * 1000)) : null, L, M, B, Y,
   ]);
 }
 
@@ -692,6 +713,8 @@ function buildExport() {
     pursuit: { t0_ms: Math.round(P.t0 - REC.t0), ...{ lead: P.lead, dur: P.dur, cx: P.cx, cy: P.cy, ax: P.ax, ay: P.ay }, formula: 'x = cx + ax*sin(3wt), y = cy + ay*sin(2wt), w = 2*pi/dur' },
     wiggle: { t0_ms: Math.round(WG.t0 - REC.t0), dur: WG.dur },
     calibration: c ? { set: c.setName, lambda: c.lambda, cvErrPx: c.cvErr, cvErrXPx: c.cvErrX, cvErrYPx: c.cvErrY, jitterPx: c.jitter, alt: c.alt, perTarget: c.perTarget, nSamples: c.nSamples, nTargets: c.nTargets, head: G.head , quick: !!c.quick, checkPx: c.check ?? null, fitPx: c.fit ?? null, pose: G.pose0,
+      // Point mobile : nombre d'images, s'il a servi au modèle, et l'erreur du meilleur modèle sans lui et avec lui.
+      pursuit: c.pursuit || null, pursuitLagMs: PURSUIT_LAG,
       memory: G.mem.map((e) => ({ kind: e.kind, nTargets: e.nTargets, lambda: e.lambda, pose: e.pose, at: new Date(e.at).toISOString() })) } : null,
     columns: REC_COLUMNS, landmarkIndex: REC_LM, blendshapeNames: REC_BS,
     frames: REC.frames,
@@ -711,7 +734,12 @@ function buildSummary() {
     `images : points ${n[0]} · poursuite ${n[1]} · tête ${n[2]}`,
   ];
   if (c && c.quick) out.push(`recalibration courte sur ${c.nTargets} points · λ ${c.lambda} · contrôle au centre ${px(c.check)} · tremblement ${px(c.jitter)} · distance ≈ ${Math.round(G.dist)} cm · précision non mesurée${c.cvErr ? ` (dernière calibration complète : ${px(c.cvErr)})` : ''}`);
-  else if (c) out.push(`validation croisée : yeux ${px(c.alt.yeux)} · yeux+tête ${px(c.alt['yeux+tête'])} → « ${c.setName} », λ ${c.lambda} · largeur ${px(c.cvErrX)} · hauteur ${px(c.cvErrY)} · tremblement ${px(c.jitter)} · distance ≈ ${Math.round(G.dist)} cm`);
+  else if (c) {
+    const alts = Object.entries(c.alt).map(([name, v]) => `${name} ${px(v)}`).join(' · ');
+    const pu = c.pursuit;
+    if (pu) out.push(`point mobile : ${pu.n} images · ${pu.used ? 'utilisé' : pu.cvWith === null ? 'trop peu pour servir' : 'écarté'} · cible jamais vue : sans lui ${px(pu.cvWithout)}${pu.cvWith === null ? '' : `, avec lui ${px(pu.cvWith)}`}`);
+    out.push(`validation croisée${pu && pu.used ? ' (avec le point mobile)' : ''} : ${alts} → « ${c.setName} », λ ${c.lambda} · largeur ${px(c.cvErrX)} · hauteur ${px(c.cvErrY)} · tremblement ${px(c.jitter)} · distance ≈ ${Math.round(G.dist)} cm`);
+  }
   const h = G.head;
   if (h) out.push(`tête, médianes par cible : lacet ${rg(h.yaw)}° · tangage ${rg(h.pitch)}° · roulis ${rg(h.roll)}° · cx ${rg(h.cx, 3)} · cy ${rg(h.cy, 3)} · taille ${rg(h.sc, 3)}`);
   out.push('cible x y | écart hors apprentissage dx dy | médianes des 14 mesures ×1000');
@@ -719,7 +747,7 @@ function buildSummary() {
   for (const s of C.samples) { if (!by.has(s.g)) by.set(s.g, []); by.get(s.g).push(s.f); }
   for (const [g, rows] of [...by.entries()].sort((a, b) => a[0] - b[0])) {
     const t = c && !c.quick && c.perTarget.find((q) => q.g === g); // après une recalibration courte, les écarts gardés datent d'avant
-    const med = Array.from({ length: 14 }, (_, j) => Math.round(median(rows.map((f) => f[j])) * 1000));
+    const med = Array.from({ length: N_DIRECT }, (_, j) => Math.round(median(rows.map((f) => f[j])) * 1000));
     out.push(`${g} ${C.pts[g][0]} ${C.pts[g][1]} | ${t ? `${Math.round(t.px - t.x)} ${Math.round(t.py - t.y)}` : '- -'} | ${med.join(' ')}`);
   }
   return out.join('\n');
@@ -870,6 +898,11 @@ function renderStats() {
     `≈ ${fr(c.cvErr * CM_PER_PX)} cm (largeur ${fr(c.cvErrX * CM_PER_PX)} · hauteur ${fr(c.cvErrY * CM_PER_PX)}) · ${Math.round(c.cvErr)} px · à environ ${Math.round(G.dist)} cm`,
     `tremblement ≈ ${fr(c.jitter * CM_PER_PX)} cm · modèle « ${c.setName} » · ${c.nSamples} images · ${Math.round(S.fps)} images/s · ${S.delegate} · ${S.frameW}×${S.frameH}`,
   ];
+  // Ce que le point mobile a changé, sur la même épreuve : une cible fixe que le modèle n'a pas vue.
+  const pu = c.pursuit;
+  if (pu && pu.used) lines.push(`point mobile : ${pu.n} images · sans lui ≈ ${fr(pu.cvWithout * CM_PER_PX)} cm (${Math.round(pu.cvWithout)} px)`);
+  else if (pu && pu.cvWith !== null) lines.push(`point mobile : ${pu.n} images, écartées (avec lui ≈ ${Math.round(pu.cvWith)} px) : le regard ne l'a pas assez suivi`);
+  else if (pu) lines.push(`point mobile : ${pu.n} images, trop peu pour servir`);
   if (G.head) {
     const half = (r) => fr((r[1] - r[0]) / 2);
     lines.push(`tête : lacet ±${half(G.head.yaw)}° · tangage ±${half(G.head.pitch)}° · modèle avec tête ≈ ${fr(c.alt['yeux+tête'] * CM_PER_PX)} cm`);
@@ -1168,7 +1201,8 @@ function cameraSide() {
 el.btnCalib.addEventListener('click', () => startSession('calib'));
 el.btnSeance.addEventListener('click', () => startSession('seance'));
 el.btnRetry.addEventListener('click', () => startSession(SEQ.kind === 'rapide' && G.cal ? 'rapide' : 'calib'));
-// En direct, recalibrer veut dire « j'ai bougé » : cinq points suffisent. La mesure complète reste dans la carte de précision.
+// En direct, recalibrer veut dire « j'ai bougé » : cinq points suffisent. La calibration complète (points, puis point
+// mobile) reste dans la carte de précision.
 el.btnRecal.addEventListener('click', () => startSession(G.cal ? 'rapide' : 'calib'));
 el.bannerBtn.addEventListener('click', () => startSession(G.cal ? 'rapide' : 'calib'));
 $('btnFull').addEventListener('click', () => startSession('calib'));

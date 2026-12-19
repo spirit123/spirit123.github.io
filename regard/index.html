@@ -95,11 +95,11 @@ body.tete-en-bas{--haut:env(safe-area-inset-bottom,0px);--bas:env(safe-area-inse
     <p class="cap">Gros plan : les cercles doivent coller à tes iris.</p>
     <button id="btnFlip" class="lien" aria-pressed="false">Téléphone tenu tête en bas ? Retourner la page</button>
     <p id="pvStatus" role="status">Je cherche ton visage…</p>
-    <button id="btnCalib" class="primary" disabled>Calibrer · 25 secondes</button>
+    <button id="btnCalib" class="primary" disabled>Calibrer · 50 secondes</button>
     <button id="btnSeance" class="quiet" disabled>Séance de mesure · 1 minute</button>
     <label class="opt"><input type="checkbox" id="optYeux"><span>Enregistrer aussi de petites images de mes yeux</span></label>
     <button id="btnCam" class="quiet" hidden>Changer de caméra</button>
-    <p class="fine" style="margin-top:.2rem">Calibrer : 13 points à fixer un à un. La séance ajoute deux exercices enregistrés, pour améliorer le modèle.</p>
+    <p class="fine" style="margin-top:.2rem">Calibrer : 13 points à fixer un à un, puis un point à suivre des yeux. La séance ajoute un exercice de tête et enregistre le tout.</p>
   </div>
 </section>
 
@@ -178,7 +178,7 @@ body.tete-en-bas{--haut:env(safe-area-inset-bottom,0px);--bas:env(safe-area-inse
       <small id="zonesSub">Regarde une case pour l'allumer.</small>
     </div>
     <div id="carte" hidden>
-      <div class="titre"><strong>Carte de précision</strong><button id="btnMesures">Mesures…</button><button id="btnFull">Remesurer · 25 s</button></div>
+      <div class="titre"><strong>Carte de précision</strong><button id="btnMesures">Mesures…</button><button id="btnFull">Remesurer · 50 s</button></div>
       <small>Chaque trait va d'une cible à l'endroit où le modèle l'aurait placée.</small>
       <div id="stats"></div>
       <button id="btnForget" hidden>Oublier les autres tenues</button>
@@ -217,6 +217,6 @@ body.tete-en-bas{--haut:env(safe-area-inset-bottom,0px);--bas:env(safe-area-inse
   </div>
 </section>
 
-<script type="module" src="./app.js?v=14"></script>
+<script type="module" src="./app.js?v=15"></script>
 </body>
 </html>

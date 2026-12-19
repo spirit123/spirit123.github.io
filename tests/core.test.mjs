@@ -5,6 +5,7 @@ import {
   LM, extractFeatures, calibrate, calibrateQuick, predict, fitRidge, FixationFilter, pickZone, BlinkGate,
   CALIB_TARGETS, QUICK_TARGETS, suggestGrid, median, distanceCm, poseOf, poseChange, POSE_LIMITS,
   ridgeStats, fitRidgeBlend, blendModel, poseWeight,
+  withProducts, N_DIRECT, FEATURE_SETS, PURSUIT_LAG, PURSUIT_MIN,
 } from '../regard/gaze-core.js';
 import { SimFace } from '../regard/sim.js';
 
@@ -228,6 +229,123 @@ check('mémoire des tenues : deux tenues apprises servent entre les deux, sans r
   const home = testError(s0, c0.model, 150).mean, homeMem = testError(s0, blendModel([e0, e4], pose(s0)).model, 150).mean;
   assert.ok(homeMem < 1.25 * home + 5, `sur place : ${homeMem.toFixed(0)} px avec la mémoire, ${home.toFixed(0)} px sans`);
 });
+
+console.log('\n== Point mobile : la calibration apprend aussi sur lui ==');
+// Le point mobile de la page : courbe de Lissajous 3:2, 20 secondes. Le regard simulé le suit avec le retard supposé.
+function runPursuit(sim, { dur = 20000, follow = true, from = 0 } = {}) {
+  const out = [], w = 2 * Math.PI / (dur / 1000);
+  const pos = (t) => { const q = Math.min(Math.max(t, 0), dur) / 1000; return [sim.vw / 2 + 0.42 * sim.vw * Math.sin(3 * w * q), sim.vh / 2 + 0.43 * sim.vh * Math.sin(2 * w * q)]; };
+  for (let t = from; t < dur; t += 33) {
+    const [x, y] = pos(t - PURSUIT_LAG);
+    const m = extractFeatures(follow ? sim.frame(x, y) : sim.frame(sim.vw / 2, sim.vh / 2), IMG_W, IMG_H);
+    if (m && t > 600 && t < dur - 100) out.push({ f: m.f, x, y });
+  }
+  return out;
+}
+// Un œil de synthèse sans bruit, dont la sensibilité horizontale baisse vers le bas de l'écran (comme les vrais) :
+// la bonne réponse contient un produit h·v, qu'un modèle droit ne peut pas rendre.
+function bentEye(u, v) {
+  const h = 0.8 * u * (1 - 0.3 * v), d = new Float64Array(N_DIRECT);
+  d[0] = h + 0.02; d[1] = h - 0.02; d[2] = 0.5 * v; d[3] = 0.5 * v + 0.01; d[4] = -0.3 + 0.2 * v; d[5] = -0.3 + 0.2 * v; d[6] = 0.3 + 0.1 * v; d[7] = 0.3 + 0.1 * v;
+  d[13] = 1;
+  return { f: withProducts(d), x: 400 + 350 * u, y: 400 + 380 * v };
+}
+function bentData() {
+  const samples = [], pursuit = [];
+  CALIB_TARGETS.forEach(([fx, fy], g) => { for (let i = 0; i < 20; i++) samples.push({ ...bentEye(2 * fx - 1, 2 * fy - 1), g }); });
+  for (let i = 0; i < 600; i++) { const t = 2 * Math.PI * i / 600; pursuit.push(bentEye(0.84 * Math.sin(3 * t), 0.86 * Math.sin(2 * t))); }
+  return { samples, pursuit };
+}
+const errOn = (model, pts) => pts.reduce((a, q) => { const p = predict(model, q.f); return a + Math.hypot(p[0] - q.x, p[1] - q.y); }, 0) / pts.length;
+
+check('les quatre produits suivent les mesures directes', () => {
+  const d = Float64Array.from({ length: N_DIRECT }, (_, i) => 0.1 * (i + 1));
+  const f = withProducts(d);
+  assert.equal(f.length, N_DIRECT + 4);
+  const h = (d[0] + d[1]) / 2, v = (d[2] + d[3]) / 2, u = (d[4] + d[5]) / 2;
+  for (const [i, want] of [[14, h * v / 6], [15, h * h / 6], [16, v * v / 6], [17, h * u / 6]]) assert.ok(Math.abs(f[i] - want) < 1e-12, `mesure ${i}`);
+  const m = extractFeatures(new SimFace({ seed: 3 }).frame(200, 300), IMG_W, IMG_H);
+  assert.equal(m.f.length, N_DIRECT + 4);
+  const g = withProducts(m.f.subarray(0, N_DIRECT));
+  for (let i = 0; i < g.length; i++) assert.ok(Math.abs(g[i] - m.f[i]) < 1e-12, `image simulée, mesure ${i}`);
+});
+
+check('sans point mobile, la calibration est celle d\'avant : même épreuve, cible par cible', () => {
+  const { samples } = bentData();
+  const res = calibrate(samples);
+  assert.ok(res.ok && res.pursuit === null && !('yeux+produits' in res.alt), 'ni point mobile, ni produits');
+  // L'épreuve refaite à la main, en réapprenant sur les images elles-mêmes à chaque tour.
+  let sum = 0;
+  for (let g = 0; g < 13; g++) {
+    const m = fitRidge(samples.filter((q) => q.g !== g), FEATURE_SETS[res.setName], res.lambda);
+    const held = samples.filter((q) => q.g === g), ps = held.map((q) => predict(m, q.f));
+    sum += Math.hypot(median(ps.map((p) => p[0])) - held[0].x, median(ps.map((p) => p[1])) - held[0].y) / 13;
+  }
+  assert.ok(Math.abs(sum - res.cvErr) < 1e-6, `${sum} contre ${res.cvErr}`);
+  const direct = fitRidge(samples, FEATURE_SETS[res.setName], res.lambda);
+  assert.ok(Math.abs(errOn(direct, samples) - errOn(res.model, samples)) < 1e-9);
+});
+
+check('œil dont la sensibilité baisse vers le bas : avec le point mobile, le modèle se courbe et l\'erreur fond', () => {
+  const { samples, pursuit } = bentData();
+  const plain = calibrate(samples), rich = calibrate(samples, { pursuit });
+  assert.ok(rich.ok && rich.pursuit && rich.pursuit.used && rich.pursuit.n === pursuit.length, 'le point mobile doit servir');
+  assert.equal(rich.setName, 'yeux+produits');
+  assert.ok(Math.abs(rich.pursuit.cvWithout - plain.cvErr) < 1e-9 && Math.abs(rich.pursuit.cvWith - rich.cvErr) < 1e-9, 'les deux erreurs annoncées');
+  assert.ok(rich.cvErr < 0.65 * plain.cvErr, `cible jamais vue : ${rich.cvErr.toFixed(1)} px avec, ${plain.cvErr.toFixed(1)} px sans`);
+  // Regards jamais vus, partout dans l'écran.
+  const fresh = [];
+  for (let i = 0; i < 15; i++) for (let j = 0; j < 15; j++) fresh.push(bentEye(-0.9 + 1.8 * i / 14, -0.9 + 1.8 * j / 14));
+  const a = errOn(plain.model, fresh), b = errOn(rich.model, fresh);
+  console.log(`       cible jamais vue : ${plain.cvErr.toFixed(1)} px sans, ${rich.cvErr.toFixed(1)} px avec · regards jamais vus : ${a.toFixed(1)} px sans, ${b.toFixed(1)} px avec`);
+  assert.ok(b < 0.7 * a, `regards jamais vus : ${b.toFixed(1)} px avec, ${a.toFixed(1)} px sans`);
+});
+
+check('le point mobile pèse autant que les points, et la mémoire des tenues reçoit le même mélange', () => {
+  const { samples, pursuit } = bentData();
+  const res = calibrate(samples, { pursuit });
+  const part = (rows, sel) => ({ stats: ridgeStats(rows, sel), w: 1 / rows.length });
+  const want = fitRidgeBlend([part(samples, FEATURE_SETS[res.setName]), part(pursuit, FEATURE_SETS[res.setName])], res.lambda);
+  const probe = [bentEye(0.3, -0.6), bentEye(-0.7, 0.8)];
+  for (const q of probe) { const p = predict(res.model, q.f), w = predict(want, q.f); assert.ok(Math.hypot(p[0] - w[0], p[1] - w[1]) < 1e-6, 'modèle'); }
+  // Le résumé gardé pour la mémoire redonne, seul, le modèle « yeux » appris sur points + point mobile.
+  const mem = blendModel([{ stats: res.stats, lambda: res.lambdaYeux, pose: null }], null).model;
+  const yeux = fitRidgeBlend([part(samples, FEATURE_SETS.yeux), part(pursuit, FEATURE_SETS.yeux)], res.lambdaYeux);
+  for (const q of probe) { const p = predict(mem, q.f), w = predict(yeux, q.f); assert.ok(Math.hypot(p[0] - w[0], p[1] - w[1]) < 1e-6, 'mémoire'); }
+  assert.ok(Math.abs(res.stats.n - 2 * samples.length) < 1e-9, 'poids total : deux fois celui des points');
+});
+
+check('point mobile non suivi (le regard reste au centre) : il est écarté, le modèle est celui des points seuls', () => {
+  const sim = new SimFace({ seed: 21, vw: 700, vh: 780, cmPerPx: 0.0194, camY: -30 });
+  const samples = runCalibration(sim), lazy = runPursuit(sim, { follow: false });
+  const plain = calibrate(samples), res = calibrate(samples, { pursuit: lazy });
+  assert.ok(res.pursuit && res.pursuit.used === false, 'écarté');
+  assert.ok(res.pursuit.cvWith > res.pursuit.cvWithout, 'il aurait dégradé le résultat');
+  assert.equal(res.setName, plain.setName); assert.equal(res.lambda, plain.lambda);
+  assert.ok(Math.abs(res.cvErr - plain.cvErr) < 1e-9);
+  const m = extractFeatures(sim.frame(150, 600), IMG_W, IMG_H), p = predict(res.model, m.f), q = predict(plain.model, m.f);
+  assert.ok(Math.hypot(p[0] - q[0], p[1] - q[1]) < 1e-9, 'même modèle');
+});
+
+check('point mobile trop court (moins de 5 secondes d\'images) : on fait sans', () => {
+  const sim = new SimFace({ seed: 22, vw: 700, vh: 780, cmPerPx: 0.0194, camY: -30 });
+  const samples = runCalibration(sim), short = runPursuit(sim).slice(0, PURSUIT_MIN - 1);
+  const plain = calibrate(samples), res = calibrate(samples, { pursuit: short });
+  assert.ok(res.ok && res.pursuit && res.pursuit.used === false && res.pursuit.cvWith === null && res.pursuit.n === short.length, JSON.stringify(res.pursuit));
+  assert.ok(Math.abs(res.cvErr - plain.cvErr) < 1e-9 && res.setName === plain.setName, 'même résultat que sans lui');
+});
+
+for (const [name, opts] of [['écran plié', { seed: 31, vw: 412, vh: 915, cmPerPx: 0.0159 }], ['écran déplié', { seed: 32, vw: 700, vh: 780, cmPerPx: 0.0194, camY: -30 }], ['écran déplié, à 45 cm, bruit ×2', { seed: 33, vw: 700, vh: 780, cmPerPx: 0.0194, dist: 45, noise: 2 }]]) {
+  check(`visage simulé, ${name} : le point mobile sert et ne coûte rien`, () => {
+    const sim = new SimFace(opts);
+    const samples = runCalibration(sim), pursuit = runPursuit(sim);
+    const plain = calibrate(samples), rich = calibrate(samples, { pursuit });
+    assert.ok(rich.pursuit && rich.pursuit.used, 'le point mobile doit servir');
+    const a = testError(sim, plain.model, 200).mean, b = testError(sim, rich.model, 200).mean;
+    console.log(`       regards jamais vus : ${cm(a, sim)} sans, ${cm(b, sim)} avec (« ${rich.setName} », λ ${rich.lambda}) · annoncé ${cm(plain.cvErr, sim)} → ${cm(rich.cvErr, sim)}`);
+    assert.ok(b < 1.1 * a + 3, `${b.toFixed(0)} px avec, ${a.toFixed(0)} px sans`);
+  });
+}
 
 console.log('\n== Chaîne complète sur visage simulé ==');
 const scenarios = [

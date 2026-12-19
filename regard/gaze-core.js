@@ -3,7 +3,7 @@
 //
 // Chaîne : repères du visage (MediaPipe, 478 points)
 //          -> mesures par image (position de l'iris dans l'œil, paupières, pose de tête)
-//          -> régression ridge apprise à la calibration
+//          -> régression ridge apprise à la calibration (points fixes, puis point mobile)
 //          -> point à l'écran, puis filtre de fixation.
 
 // ---------------------------------------------------------------------------
@@ -23,7 +23,10 @@ export const N_LANDMARKS = 478;
 export const FEATURE_NAMES = [
   'hR', 'hL', 'vR', 'vL', 'upR', 'upL', 'loR', 'loL', // yeux et paupières
   'yaw', 'pitch', 'roll', 'cx', 'cy', 'sc',           // pose et position de la tête
+  'h·v', 'h²', 'v²', 'h·up',                          // produits des moyennes des deux yeux (voir withProducts)
 ];
+/** Nombre de mesures directes, celles qu'on lit sur l'image. Les suivantes s'en déduisent. */
+export const N_DIRECT = 14;
 
 // Échelles fixes : elles ramènent chaque mesure à un ordre de grandeur proche de 1
 // pour un regard qui parcourt l'écran. Fixes (et non calculées sur les données) pour
@@ -33,9 +36,27 @@ const SCALE = [12, 12, 12, 12, 12, 12, 12, 12, 4, 4, 4, 4, 4, 8];
 export const FEATURE_SETS = {
   yeux: [0, 1, 2, 3, 4, 5, 6, 7],
   'yeux+tête': [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+  'yeux+produits': [0, 1, 2, 3, 4, 5, 6, 7, 14, 15, 16, 17],
 };
 
 const LAMBDAS = [0.003, 0.01, 0.03, 0.1, 0.3, 1];
+// Avec le point mobile, la calibration compte bien plus de positions du regard : un modèle moins lissé devient utile.
+const LAMBDAS_RICH = [0.001, ...LAMBDAS];
+
+/**
+ * Ajoute aux 14 mesures directes quatre produits, pris sur la moyenne des deux yeux : h·v, h², v² et h·paupière du haut.
+ * Ils laissent le modèle se courber : le regard ne déplace pas l'iris d'autant partout (moins dans les coins du bas,
+ * où les paupières se referment). Treize cibles ne suffisent pas à régler ces termes ; avec le point mobile, si.
+ * @param direct les 14 mesures directes, déjà à l'échelle
+ * @returns Float64Array(18)
+ */
+export function withProducts(direct) {
+  const f = new Float64Array(N_DIRECT + 4);
+  for (let i = 0; i < N_DIRECT; i++) f[i] = direct[i];
+  const h = (f[0] + f[1]) / 2, v = (f[2] + f[3]) / 2, u = (f[4] + f[5]) / 2;
+  f[14] = h * v / 6; f[15] = h * h / 6; f[16] = v * v / 6; f[17] = h * u / 6;
+  return f;
+}
 
 // ---------------------------------------------------------------------------
 // Mesures par image
@@ -58,7 +79,8 @@ function eyeMeasure(a, b, up, lo, iris) {
  * @param lm  tableau de {x, y, z} normalisés (sortie MediaPipe)
  * @param W,H taille de l'image caméra en pixels
  * @returns null si le visage est inexploitable, sinon
- *          { f: Float64Array(14), open, eyeW, irisPx, turn, eyes: [droit, gauche] }
+ *          { f: Float64Array(18), open, eyeW, irisPx, turn, eyes: [droit, gauche] }
+ *          f : les 14 mesures directes, puis quatre produits (voir withProducts)
  *          turn : angle du visage dans l'image (0 = droit, ±π/2 = couché, π = à l'envers)
  */
 export function extractFeatures(lm, W, H) {
@@ -105,11 +127,11 @@ export function extractFeatures(lm, W, H) {
   const sc = d(mR, mL) / W;
 
   const raw = [eR.h, eL.h, eR.v, eL.v, eR.up, eL.up, eR.lo, eL.lo, yaw, pitch, roll, cx, cy, sc];
-  const f = new Float64Array(raw.length);
   for (let i = 0; i < raw.length; i++) {
     if (!Number.isFinite(raw[i])) return null;
-    f[i] = raw[i] * SCALE[i];
+    raw[i] *= SCALE[i];
   }
+  const f = withProducts(raw);
   const open = ((eR.lo - eR.up) + (eL.lo - eL.up)) / 2;
   // Diamètre horizontal de l'iris, en pixels de l'image (moyenne des deux yeux).
   const irisPx = (d(p2(LM.R_RING[0]), p2(LM.R_RING[2])) + d(p2(LM.L_RING[0]), p2(LM.L_RING[2]))) / 2;
@@ -278,16 +300,29 @@ function groupByTarget(samples) {
   return map;
 }
 
-function looError(groups, sel, lambda) {
+// Point mobile : après les points fixes, un point parcourt l'écran et le regard le suit.
+/** Retard (ms) entre la position du point mobile et ce que montre l'image : l'œil qui suit, plus la caméra. Mesuré sur 13 séances réelles. */
+export const PURSUIT_LAG = 225;
+/** Nombre d'images en dessous duquel le point mobile n'a pas été assez suivi pour servir (≈ 5 secondes). */
+export const PURSUIT_MIN = 150;
+
+function looError(parts, lambda, extra) {
   // Une cible entière est mise de côté à chaque tour, puis prédite par les autres.
+  // parts : [{ rows, stats }], une entrée par cible ; extra : résumé des images du point mobile. Il reste toujours
+  // dans l'apprentissage, et pèse en tout autant que l'ensemble des points fixes.
+  let total = 0;
+  for (const p of parts) total += p.stats.n;
   const per = [];
-  for (const [g, held] of groups) {
+  for (const held of parts) {
+    const nTrain = total - held.stats.n;
     const train = [];
-    for (const [g2, rows] of groups) if (g2 !== g) for (const r of rows) train.push(r);
-    const m = fitRidge(train, sel, lambda);
-    const px = median(held.map((r) => predict(m, r.f)[0]));
-    const py = median(held.map((r) => predict(m, r.f)[1]));
-    per.push({ g, x: held[0].x, y: held[0].y, px, py, err: Math.hypot(px - held[0].x, py - held[0].y) });
+    for (const p of parts) if (p !== held) train.push({ stats: p.stats, w: 1 / nTrain });
+    if (extra) train.push({ stats: extra, w: 1 / extra.n });
+    const m = fitRidgeBlend(train, lambda);
+    const ps = held.rows.map((r) => predict(m, r.f));
+    const px = median(ps.map((q) => q[0])), py = median(ps.map((q) => q[1]));
+    const { g, x, y } = held.rows[0];
+    per.push({ g, x, y, px, py, err: Math.hypot(px - x, py - y) });
   }
   const mean = per.reduce((a, p) => a + p.err, 0) / per.length;
   const ax = per.reduce((a, p) => a + Math.abs(p.px - p.x), 0) / per.length;
@@ -295,12 +330,34 @@ function looError(groups, sel, lambda) {
   return { mean, ax, ay, per };
 }
 
+/** Somme pondérée de deux résumés (voir ridgeStats) : wa·a + wb·b. */
+function mixStats(a, wa, b, wb) {
+  const d = a.sel.length;
+  const st = { n: wa * a.n + wb * b.n, sel: a.sel.slice(), sx: new Float64Array(d), sy: [wa * a.sy[0] + wb * b.sy[0], wa * a.sy[1] + wb * b.sy[1]], sxx: [], sxy: [] };
+  for (let j = 0; j < d; j++) {
+    st.sx[j] = wa * a.sx[j] + wb * b.sx[j];
+    st.sxy.push([wa * a.sxy[j][0] + wb * b.sxy[j][0], wa * a.sxy[j][1] + wb * b.sxy[j][1]]);
+    const row = new Float64Array(d);
+    for (let k = 0; k < d; k++) row[k] = wa * a.sxx[j][k] + wb * b.sxx[j][k];
+    st.sxx.push(row);
+  }
+  return st;
+}
+
 /**
- * @param samples [{f, x, y, g}]  g : numéro de la cible
- * @returns { ok, reason?, model, setName, lambda, cvErr, cvErrX, cvErrY, perTarget, jitter, nTargets, nSamples }
- *          cvErr : erreur moyenne en distance ; cvErrX, cvErrY : erreur moyenne en largeur et en hauteur.
+ * @param samples [{f, x, y, g}]  images des points fixes ; g : numéro de la cible
+ * @param pursuit [{f, x, y}]     images du point mobile (option) ; (x, y) : où était le point PURSUIT_LAG ms plus tôt
+ * @returns { ok, reason?, model, setName, lambda, cvErr, cvErrX, cvErrY, perTarget, jitter, nTargets, nSamples, alt, pursuit }
+ *          cvErr : erreur moyenne en distance sur une cible fixe jamais vue ; cvErrX, cvErrY : en largeur et en hauteur.
+ *          pursuit : null si l'appelant n'a pas donné de point mobile, sinon { n, used, cvWithout, cvWith } : nombre
+ *          d'images, s'il a servi, et l'erreur du meilleur modèle sans lui et avec lui (cvWith : null s'il y avait
+ *          trop peu d'images pour l'essayer).
+ *
+ * Mesuré sur 13 séances réelles (trois tenues du téléphone) : apprendre aussi sur le point mobile réduit l'erreur sur
+ * une cible fixe jamais vue dans chacune des 13 (69 → 54 px en moyenne), et de 17 % sur un morceau de poursuite que
+ * le modèle n'a pas vu. Le gain vient du nombre de positions du regard : 13 avec les points, des centaines avec lui.
  */
-export function calibrate(samples, { minPerTarget = 6, minTargets = 7 } = {}) {
+export function calibrate(samples, { minPerTarget = 6, minTargets = 7, pursuit = null } = {}) {
   const raw = groupByTarget(samples);
   const groups = new Map();
   for (const [g, rows] of raw) {
@@ -312,20 +369,36 @@ export function calibrate(samples, { minPerTarget = 6, minTargets = 7 } = {}) {
   }
   const all = [];
   for (const rows of groups.values()) for (const r of rows) all.push(r);
+  const extra = pursuit && pursuit.length >= PURSUIT_MIN ? pursuit : null;
 
-  const best = {};
-  for (const [name, sel] of Object.entries(FEATURE_SETS)) {
-    for (const lambda of LAMBDAS) {
-      const cv = looError(groups, sel, lambda);
-      if (!best[name] || cv.mean < best[name].cv.mean) best[name] = { name, sel, lambda, cv };
+  // Meilleur réglage de chaque jeu de mesures, sans puis avec le point mobile.
+  const search = (rich) => {
+    const best = {};
+    for (const [name, sel] of Object.entries(FEATURE_SETS)) {
+      if (name === 'yeux+produits' && !rich) continue; // treize cibles seules ne règlent pas ces termes
+      const parts = [...groups.values()].map((rows) => ({ rows, stats: ridgeStats(rows, sel) }));
+      const ex = rich ? ridgeStats(extra, sel) : null;
+      for (const lambda of rich ? LAMBDAS_RICH : LAMBDAS) {
+        const cv = looError(parts, lambda, ex);
+        if (!best[name] || cv.mean < best[name].cv.mean) best[name] = { name, sel, lambda, cv, ex };
+      }
     }
-  }
-  // La pose de tête n'entre que si elle apporte un gain net : rien dans une
-  // calibration tête immobile ne permet de vérifier qu'elle aidera quand on bouge.
-  let pick = best.yeux;
-  if (best['yeux+tête'].cv.mean < 0.9 * best.yeux.cv.mean) pick = best['yeux+tête'];
+    // La pose de tête n'entre que si elle apporte un gain net : rien dans une
+    // calibration tête immobile ne permet de vérifier qu'elle aidera quand on bouge.
+    let pick = best.yeux;
+    if (best['yeux+produits'] && best['yeux+produits'].cv.mean < pick.cv.mean) pick = best['yeux+produits'];
+    if (best['yeux+tête'].cv.mean < 0.9 * pick.cv.mean) pick = best['yeux+tête'];
+    return { best, pick };
+  };
+  const plain = search(false), rich = extra ? search(true) : null;
+  // Le point mobile sert, sauf s'il dégrade nettement l'erreur sur les points fixes : c'est qu'il n'a pas été suivi.
+  const used = !!rich && !(plain.pick.cv.mean < 0.9 * rich.pick.cv.mean);
+  const { best, pick } = used ? rich : plain;
 
-  const model = fitRidge(all, pick.sel, pick.lambda);
+  const pointStats = (sel) => ridgeStats(all, sel);
+  const model = used
+    ? fitRidgeBlend([{ stats: pointStats(pick.sel), w: 1 / all.length }, { stats: pick.ex, w: 1 / pick.ex.n }], pick.lambda)
+    : fitRidge(all, pick.sel, pick.lambda);
 
   // Tremblement : dispersion des prédictions image par image autour d'une même cible.
   const spreads = [];
@@ -336,13 +409,18 @@ export function calibrate(samples, { minPerTarget = 6, minTargets = 7 } = {}) {
     spreads.push(Math.sqrt(ps.reduce((a, p) => a + (p[0] - cx) ** 2 + (p[1] - cy) ** 2, 0) / ps.length));
   }
 
+  // Pour la mémoire des tenues : le résumé des images vues par le modèle « yeux » seul, et son réglage.
+  // Avec le point mobile, ses images y entrent avec le même poids total que celles des points.
+  const yeux = FEATURE_SETS.yeux;
+  const stats = used ? mixStats(pointStats(yeux), 1, best.yeux.ex, all.length / best.yeux.ex.n) : pointStats(yeux);
+
   return {
     ok: true, model, setName: pick.name, lambda: pick.lambda,
     cvErr: pick.cv.mean, cvErrX: pick.cv.ax, cvErrY: pick.cv.ay, perTarget: pick.cv.per, jitter: median(spreads),
     nTargets: groups.size, nSamples: all.length,
-    alt: { yeux: best.yeux.cv.mean, 'yeux+tête': best['yeux+tête'].cv.mean },
-    // Pour la mémoire des tenues : le résumé de ces images, et le réglage du modèle « yeux » seul.
-    stats: ridgeStats(all, FEATURE_SETS.yeux), lambdaYeux: best.yeux.lambda,
+    alt: Object.fromEntries(Object.entries(best).map(([name, b]) => [name, b.cv.mean])),
+    pursuit: pursuit ? { n: pursuit.length, used, cvWithout: plain.pick.cv.mean, cvWith: rich ? rich.pick.cv.mean : null } : null,
+    stats, lambdaYeux: best.yeux.lambda,
   };
 }
 

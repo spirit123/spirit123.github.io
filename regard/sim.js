@@ -6,7 +6,7 @@
 // sténopé au-dessus de l'écran, et du bruit sur chaque repère.
 // Repère caméra : x vers la droite de l'image, y vers le bas, z vers la personne (cm).
 
-import { LM, N_LANDMARKS } from './gaze-core.js?v=15';
+import { LM, N_LANDMARKS } from './gaze-core.js?v=16';
 
 function mulberry32(seed) {
   let a = seed >>> 0;

@@ -309,16 +309,11 @@ export const PURSUIT_MIN = 150;
 function looError(parts, lambda, extra) {
   // Une cible entière est mise de côté à chaque tour, puis prédite par les autres.
   // parts : [{ rows, stats }], une entrée par cible ; extra : résumé des images du point mobile. Il reste toujours
-  // dans l'apprentissage, et pèse en tout autant que l'ensemble des points fixes.
-  let total = 0;
-  for (const p of parts) total += p.stats.n;
+  // dans l'apprentissage, où il n'apporte que la forme du modèle (voir shapeStats).
   const per = [];
   for (const held of parts) {
-    const nTrain = total - held.stats.n;
-    const train = [];
-    for (const p of parts) if (p !== held) train.push({ stats: p.stats, w: 1 / nTrain });
-    if (extra) train.push({ stats: extra, w: 1 / extra.n });
-    const m = fitRidgeBlend(train, lambda);
+    const points = addStats(parts.filter((p) => p !== held).map((p) => p.stats));
+    const m = fitRidgeBlend([{ stats: extra ? shapeStats(points, extra) : points, w: 1 }], lambda);
     const ps = held.rows.map((r) => predict(m, r.f));
     const px = median(ps.map((q) => q[0])), py = median(ps.map((q) => q[1]));
     const { g, x, y } = held.rows[0];
@@ -330,16 +325,45 @@ function looError(parts, lambda, extra) {
   return { mean, ax, ay, per };
 }
 
-/** Somme pondérée de deux résumés (voir ridgeStats) : wa·a + wb·b. */
-function mixStats(a, wa, b, wb) {
-  const d = a.sel.length;
-  const st = { n: wa * a.n + wb * b.n, sel: a.sel.slice(), sx: new Float64Array(d), sy: [wa * a.sy[0] + wb * b.sy[0], wa * a.sy[1] + wb * b.sy[1]], sxx: [], sxy: [] };
+/** Somme de résumés (voir ridgeStats) : le résumé de toutes leurs images réunies. */
+function addStats(list) {
+  const d = list[0].sel.length;
+  const st = { n: 0, sel: list[0].sel.slice(), sx: new Float64Array(d), sy: [0, 0], sxx: Array.from({ length: d }, () => new Float64Array(d)), sxy: Array.from({ length: d }, () => [0, 0]) };
+  for (const a of list) {
+    st.n += a.n; st.sy[0] += a.sy[0]; st.sy[1] += a.sy[1];
+    for (let j = 0; j < d; j++) {
+      st.sx[j] += a.sx[j]; st.sxy[j][0] += a.sxy[j][0]; st.sxy[j][1] += a.sxy[j][1];
+      for (let k = 0; k < d; k++) st.sxx[j][k] += a.sxx[j][k];
+    }
+  }
+  return st;
+}
+
+/**
+ * Résumé d'une calibration faite de points fixes et d'un point mobile, où le point mobile n'apporte que la FORME du
+ * modèle : comment le point à l'écran bouge quand les mesures bougent. Chaque exercice est centré sur sa propre
+ * moyenne, les deux pèsent autant, et le DÉCALAGE (où tombe le point pour des mesures données) vient des points seuls.
+ *
+ * Pourquoi : d'un exercice à l'autre, les yeux ne sont pas dans le même état. Sur 15 séances réelles, ils sont un peu
+ * moins ouverts pendant le point mobile que sur les points fixes (14 fois sur 15), et le modèle des points place alors
+ * le regard 40 px trop bas en moyenne, jusqu'à 133 px. Apprendre le tout d'un bloc mélange ce décalage à la forme.
+ * @returns un résumé qui, donné seul à fitRidgeBlend, rend ce modèle ; il pèse comme les points (n = points.n).
+ */
+export function shapeStats(points, mobile) {
+  const d = points.sel.length, n = points.n;
+  const mp = Array.from(points.sx, (v) => v / points.n), yp = [points.sy[0] / points.n, points.sy[1] / points.n];
+  const mm = Array.from(mobile.sx, (v) => v / mobile.n), ym = [mobile.sy[0] / mobile.n, mobile.sy[1] / mobile.n];
+  const st = { n, sel: points.sel.slice(), sx: Float64Array.from(mp, (v) => v * n), sy: [yp[0] * n, yp[1] * n], sxx: [], sxy: [] };
   for (let j = 0; j < d; j++) {
-    st.sx[j] = wa * a.sx[j] + wb * b.sx[j];
-    st.sxy.push([wa * a.sxy[j][0] + wb * b.sxy[j][0], wa * a.sxy[j][1] + wb * b.sxy[j][1]]);
     const row = new Float64Array(d);
-    for (let k = 0; k < d; k++) row[k] = wa * a.sxx[j][k] + wb * b.sxx[j][k];
+    for (let k = 0; k < d; k++) {
+      const cov = ((points.sxx[j][k] / points.n - mp[j] * mp[k]) + (mobile.sxx[j][k] / mobile.n - mm[j] * mm[k])) / 2;
+      row[k] = n * (cov + mp[j] * mp[k]);
+    }
     st.sxx.push(row);
+    const c0 = ((points.sxy[j][0] / points.n - mp[j] * yp[0]) + (mobile.sxy[j][0] / mobile.n - mm[j] * ym[0])) / 2;
+    const c1 = ((points.sxy[j][1] / points.n - mp[j] * yp[1]) + (mobile.sxy[j][1] / mobile.n - mm[j] * ym[1])) / 2;
+    st.sxy.push([n * (c0 + mp[j] * yp[0]), n * (c1 + mp[j] * yp[1])]);
   }
   return st;
 }
@@ -349,13 +373,16 @@ function mixStats(a, wa, b, wb) {
  * @param pursuit [{f, x, y}]     images du point mobile (option) ; (x, y) : où était le point PURSUIT_LAG ms plus tôt
  * @returns { ok, reason?, model, setName, lambda, cvErr, cvErrX, cvErrY, perTarget, jitter, nTargets, nSamples, alt, pursuit }
  *          cvErr : erreur moyenne en distance sur une cible fixe jamais vue ; cvErrX, cvErrY : en largeur et en hauteur.
- *          pursuit : null si l'appelant n'a pas donné de point mobile, sinon { n, used, cvWithout, cvWith } : nombre
- *          d'images, s'il a servi, et l'erreur du meilleur modèle sans lui et avec lui (cvWith : null s'il y avait
- *          trop peu d'images pour l'essayer).
+ *          pursuit : null si l'appelant n'a pas donné de point mobile, sinon { n, used, cvWithout, cvWith, offset } :
+ *          nombre d'images, s'il a servi, l'erreur du meilleur modèle sans lui et avec lui (cvWith : null s'il y
+ *          avait trop peu d'images pour l'essayer), et offset [dx, dy] : où le modèle retenu place le regard par
+ *          rapport au point mobile, en moyenne. Loin de zéro, c'est que les yeux ou la tenue ont changé entre les
+ *          deux exercices.
  *
- * Mesuré sur 13 séances réelles (trois tenues du téléphone) : apprendre aussi sur le point mobile réduit l'erreur sur
- * une cible fixe jamais vue dans chacune des 13 (69 → 54 px en moyenne), et de 17 % sur un morceau de poursuite que
- * le modèle n'a pas vu. Le gain vient du nombre de positions du regard : 13 avec les points, des centaines avec lui.
+ * Le point mobile donne la forme du modèle, les points fixes son décalage (voir shapeStats). Mesuré sur 15 séances
+ * réelles (trois tenues du téléphone) : l'erreur sur une cible fixe jamais vue passe de 71 à 56 px en moyenne, et
+ * baisse dans chacune des 15. Le gain vient du nombre de positions du regard : 13 avec les points, des centaines
+ * avec lui. Cette épreuve se passe pendant les points fixes : elle ne dit pas si le décalage tient ensuite.
  */
 export function calibrate(samples, { minPerTarget = 6, minTargets = 7, pursuit = null } = {}) {
   const raw = groupByTarget(samples);
@@ -397,8 +424,14 @@ export function calibrate(samples, { minPerTarget = 6, minTargets = 7, pursuit =
 
   const pointStats = (sel) => ridgeStats(all, sel);
   const model = used
-    ? fitRidgeBlend([{ stats: pointStats(pick.sel), w: 1 / all.length }, { stats: pick.ex, w: 1 / pick.ex.n }], pick.lambda)
+    ? fitRidgeBlend([{ stats: shapeStats(pointStats(pick.sel), pick.ex), w: 1 }], pick.lambda)
     : fitRidge(all, pick.sel, pick.lambda);
+  // Où le modèle retenu place-t-il le regard par rapport au point mobile, en moyenne ?
+  let offset = null;
+  if (extra) {
+    offset = [0, 0];
+    for (const q of extra) { const p = predict(model, q.f); offset[0] += (p[0] - q.x) / extra.length; offset[1] += (p[1] - q.y) / extra.length; }
+  }
 
   // Tremblement : dispersion des prédictions image par image autour d'une même cible.
   const spreads = [];
@@ -410,16 +443,16 @@ export function calibrate(samples, { minPerTarget = 6, minTargets = 7, pursuit =
   }
 
   // Pour la mémoire des tenues : le résumé des images vues par le modèle « yeux » seul, et son réglage.
-  // Avec le point mobile, ses images y entrent avec le même poids total que celles des points.
+  // Avec le point mobile, c'est le même mélange que pour le modèle : sa forme, et le décalage des points.
   const yeux = FEATURE_SETS.yeux;
-  const stats = used ? mixStats(pointStats(yeux), 1, best.yeux.ex, all.length / best.yeux.ex.n) : pointStats(yeux);
+  const stats = used ? shapeStats(pointStats(yeux), best.yeux.ex) : pointStats(yeux);
 
   return {
     ok: true, model, setName: pick.name, lambda: pick.lambda,
     cvErr: pick.cv.mean, cvErrX: pick.cv.ax, cvErrY: pick.cv.ay, perTarget: pick.cv.per, jitter: median(spreads),
     nTargets: groups.size, nSamples: all.length,
     alt: Object.fromEntries(Object.entries(best).map(([name, b]) => [name, b.cv.mean])),
-    pursuit: pursuit ? { n: pursuit.length, used, cvWithout: plain.pick.cv.mean, cvWith: rich ? rich.pick.cv.mean : null } : null,
+    pursuit: pursuit ? { n: pursuit.length, used, cvWithout: plain.pick.cv.mean, cvWith: rich ? rich.pick.cv.mean : null, offset } : null,
     stats, lambdaYeux: best.yeux.lambda,
   };
 }
@@ -638,6 +671,39 @@ export const CALIB_TARGETS = [
   [0.5, 0.07], [0.5, 0.93], [0.08, 0.5], [0.92, 0.5],
   [0.29, 0.285], [0.71, 0.715], [0.71, 0.285], [0.29, 0.715],
 ];
+
+/**
+ * Points du contrôle, en fraction de l'écran : six endroits où la calibration n'a rien montré, entre ses cibles,
+ * répartis autour du centre. Ils viennent après le point mobile, et ne servent pas au modèle : ils le jugent.
+ */
+export const CONTROL_TARGETS = [
+  [0.185, 0.18], [0.605, 0.39], [0.815, 0.18],
+  [0.395, 0.61], [0.815, 0.82], [0.185, 0.82],
+];
+
+/**
+ * Juge un modèle sur les points du contrôle : des cibles fixes qu'il n'a jamais vues, regardées plus tard.
+ * Contrairement à l'épreuve « cible mise de côté », celle-ci voit ce qui a changé depuis la calibration.
+ * @param samples [{f, x, y, g}] images des points du contrôle
+ * @returns null s'il y a moins de trois points exploitables, sinon { n, err, offset: [dx, dy], spread, per } :
+ *          err : erreur moyenne en distance ; offset : décalage moyen (prédit − cible) ; spread : erreur moyenne une
+ *          fois ce décalage ôté ; per : [{ g, x, y, px, py, err }].
+ */
+export function controlError(model, samples, { minPerTarget = 6 } = {}) {
+  const per = [];
+  for (const rows of groupByTarget(samples).values()) {
+    const kept = cleanTarget(rows);
+    if (kept.length < minPerTarget) continue;
+    const ps = kept.map((r) => predict(model, r.f));
+    const px = median(ps.map((q) => q[0])), py = median(ps.map((q) => q[1]));
+    const { g, x, y } = kept[0];
+    per.push({ g, x, y, px, py, err: Math.hypot(px - x, py - y) });
+  }
+  if (per.length < 3) return null;
+  const n = per.length, mean = (f) => per.reduce((a, p) => a + f(p), 0) / n;
+  const offset = [mean((p) => p.px - p.x), mean((p) => p.py - p.y)];
+  return { n, err: mean((p) => p.err), offset, spread: mean((p) => Math.hypot(p.px - p.x - offset[0], p.py - p.y - offset[1])), per };
+}
 
 /**
  * Suggère une grille dont chaque case fait au moins trois fois l'erreur moyenne, axe par axe.

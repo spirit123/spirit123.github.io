@@ -5,7 +5,7 @@ import {
   LM, extractFeatures, calibrate, calibrateQuick, predict, fitRidge, FixationFilter, pickZone, BlinkGate,
   CALIB_TARGETS, QUICK_TARGETS, suggestGrid, median, distanceCm, poseOf, poseChange, POSE_LIMITS,
   ridgeStats, fitRidgeBlend, blendModel, poseWeight,
-  withProducts, N_DIRECT, FEATURE_SETS, PURSUIT_LAG, PURSUIT_MIN,
+  withProducts, N_DIRECT, FEATURE_SETS, PURSUIT_LAG, PURSUIT_MIN, shapeStats, CONTROL_TARGETS, controlError,
 } from '../regard/gaze-core.js';
 import { SimFace } from '../regard/sim.js';
 
@@ -301,18 +301,52 @@ check('œil dont la sensibilité baisse vers le bas : avec le point mobile, le m
   assert.ok(b < 0.7 * a, `regards jamais vus : ${b.toFixed(1)} px avec, ${a.toFixed(1)} px sans`);
 });
 
-check('le point mobile pèse autant que les points, et la mémoire des tenues reçoit le même mélange', () => {
+// Le même calcul fait autrement : on ramène le point mobile sur la moyenne des points (mesures et cibles), puis on
+// apprend le tout d'un bloc, chaque exercice pesant autant. C'est la définition de « la forme seule ».
+function shapeByHand(samples, pursuit, sel, lambda) {
+  const mean = (rows, f) => rows.reduce((a, q) => a + f(q), 0) / rows.length;
+  const dims = samples[0].f.length;
+  const df = Array.from({ length: dims }, (_, j) => mean(pursuit, (q) => q.f[j]) - mean(samples, (q) => q.f[j]));
+  const dx = mean(pursuit, (q) => q.x) - mean(samples, (q) => q.x), dy = mean(pursuit, (q) => q.y) - mean(samples, (q) => q.y);
+  const moved = pursuit.map((q) => ({ f: Float64Array.from(q.f, (v, j) => v - df[j]), x: q.x - dx, y: q.y - dy }));
+  const part = (rows) => ({ stats: ridgeStats(rows, sel), w: 1 / rows.length });
+  return fitRidgeBlend([part(samples), part(moved)], lambda);
+}
+
+check('le point mobile donne la forme, les points le décalage ; la mémoire des tenues reçoit le même mélange', () => {
   const { samples, pursuit } = bentData();
   const res = calibrate(samples, { pursuit });
-  const part = (rows, sel) => ({ stats: ridgeStats(rows, sel), w: 1 / rows.length });
-  const want = fitRidgeBlend([part(samples, FEATURE_SETS[res.setName]), part(pursuit, FEATURE_SETS[res.setName])], res.lambda);
-  const probe = [bentEye(0.3, -0.6), bentEye(-0.7, 0.8)];
+  const want = shapeByHand(samples, pursuit, FEATURE_SETS[res.setName], res.lambda);
+  const probe = [bentEye(0.3, -0.6), bentEye(-0.7, 0.8), bentEye(0, 0)];
   for (const q of probe) { const p = predict(res.model, q.f), w = predict(want, q.f); assert.ok(Math.hypot(p[0] - w[0], p[1] - w[1]) < 1e-6, 'modèle'); }
-  // Le résumé gardé pour la mémoire redonne, seul, le modèle « yeux » appris sur points + point mobile.
+  // Le résumé gardé pour la mémoire redonne, seul, le modèle « yeux » fait du même mélange.
   const mem = blendModel([{ stats: res.stats, lambda: res.lambdaYeux, pose: null }], null).model;
-  const yeux = fitRidgeBlend([part(samples, FEATURE_SETS.yeux), part(pursuit, FEATURE_SETS.yeux)], res.lambdaYeux);
+  const yeux = shapeByHand(samples, pursuit, FEATURE_SETS.yeux, res.lambdaYeux);
   for (const q of probe) { const p = predict(mem, q.f), w = predict(yeux, q.f); assert.ok(Math.hypot(p[0] - w[0], p[1] - w[1]) < 1e-6, 'mémoire'); }
-  assert.ok(Math.abs(res.stats.n - 2 * samples.length) < 1e-9, 'poids total : deux fois celui des points');
+  assert.ok(Math.abs(res.stats.n - samples.length) < 1e-9, 'dans la mémoire, la calibration pèse comme ses points');
+  // Sans changement entre les deux exercices, le modèle place le regard sur le point mobile, à peu de chose près.
+  assert.ok(Math.hypot(...res.pursuit.offset) < 15, `décalage ${res.pursuit.offset.map((v) => v.toFixed(1))}`);
+});
+
+check('yeux qui changent d\'état entre les deux exercices : le modèle ne bouge pas, et la calibration le signale', () => {
+  const { samples, pursuit } = bentData();
+  const ref = calibrate(samples, { pursuit });
+  // Pendant le point mobile, les paupières sont un peu plus basses : toutes les images en portent la trace.
+  const droop = pursuit.map((q) => { const d = Float64Array.from(q.f.subarray(0, N_DIRECT)); d[4] += 0.12; d[5] += 0.12; d[6] -= 0.05; d[7] -= 0.05; d[2] += 0.04; d[3] += 0.04; return { f: withProducts(d), x: q.x, y: q.y }; });
+  const res = calibrate(samples, { pursuit: droop });
+  assert.ok(res.pursuit.used, 'le point mobile sert toujours');
+  assert.equal(res.setName, ref.setName);
+  // Sur les points fixes et ailleurs dans le même état, la réponse reste celle d'avant, à quelques pixels près
+  // (les produits ne sont pas exactement invariants : h·paupière change un peu de forme).
+  const fresh = [];
+  for (let i = 0; i < 9; i++) for (let j = 0; j < 9; j++) fresh.push(bentEye(-0.8 + 1.6 * i / 8, -0.8 + 1.6 * j / 8));
+  const gap = fresh.reduce((a, q) => { const p = predict(res.model, q.f), w = predict(ref.model, q.f); return a + Math.hypot(p[0] - w[0], p[1] - w[1]); }, 0) / fresh.length;
+  const a = errOn(ref.model, fresh), b = errOn(res.model, fresh);
+  console.log(`       regards jamais vus : ${a.toFixed(1)} px sans changement d'état, ${b.toFixed(1)} px avec · écart moyen entre les deux modèles ${gap.toFixed(1)} px · décalage signalé (${res.pursuit.offset.map((v) => v.toFixed(0)).join(', ')}) px`);
+  assert.ok(b < a + 6, `le modèle doit rester aussi bon : ${b.toFixed(1)} px contre ${a.toFixed(1)}`);
+  // Et le décalage est signalé : vu par le modèle, le regard est plus bas que le point mobile.
+  assert.ok(res.pursuit.offset[1] > 25, `décalage vertical ${res.pursuit.offset[1].toFixed(0)} px`);
+  assert.ok(Math.hypot(...ref.pursuit.offset) < 15);
 });
 
 check('point mobile non suivi (le regard reste au centre) : il est écarté, le modèle est celui des points seuls', () => {
@@ -346,6 +380,49 @@ for (const [name, opts] of [['écran plié', { seed: 31, vw: 412, vh: 915, cmPer
     assert.ok(b < 1.1 * a + 3, `${b.toFixed(0)} px avec, ${a.toFixed(0)} px sans`);
   });
 }
+
+console.log('\n== Contrôle : des points jamais vus, regardés après la calibration ==');
+check('six points de contrôle, loin des cibles de calibration et répartis autour du centre', () => {
+  assert.equal(CONTROL_TARGETS.length, 6);
+  for (const [x, y] of CONTROL_TARGETS) {
+    assert.ok(x > 0.1 && x < 0.9 && y > 0.1 && y < 0.9, 'dans l\'écran, loin des bords');
+    const near = Math.min(...CALIB_TARGETS.map(([cx, cy]) => Math.hypot(cx - x, cy - y)));
+    assert.ok(near > 0.1, `(${x}, ${y}) est à ${near.toFixed(2)} d'une cible de calibration`);
+  }
+  const mx = CONTROL_TARGETS.reduce((a, q) => a + q[0], 0) / 6, my = CONTROL_TARGETS.reduce((a, q) => a + q[1], 0) / 6;
+  assert.ok(Math.abs(mx - 0.5) < 1e-9 && Math.abs(my - 0.5) < 1e-9, 'centrés');
+});
+
+check('le contrôle retrouve l\'erreur d\'un modèle, et sépare le décalage du reste', () => {
+  const sim = new SimFace({ seed: 41, vw: 700, vh: 780, cmPerPx: 0.0194, camY: -30 });
+  const res = calibrate(runCalibration(sim), { pursuit: runPursuit(sim) });
+  const look = (shift) => {
+    const out = [];
+    CONTROL_TARGETS.forEach(([fx, fy], g) => {
+      const x = Math.round(fx * sim.vw), y = Math.round(fy * sim.vh);
+      for (let i = 0; i < 25; i++) { const m = extractFeatures(sim.frame(x + shift[0], y + shift[1]), IMG_W, IMG_H); if (m) out.push({ f: m.f, x, y, g }); }
+    });
+    return out;
+  };
+  const c = controlError(res.model, look([0, 0]));
+  assert.ok(c && c.n === 6 && c.per.length === 6, 'six points jugés');
+  assert.ok(c.err < 3 * res.cvErr + 10, `erreur au contrôle ${c.err.toFixed(0)} px pour ${res.cvErr.toFixed(0)} px annoncés`);
+  // Le regard se pose 60 px à droite et 90 px plus bas que chaque point : le contrôle doit le dire.
+  const d = controlError(res.model, look([60, 90]));
+  assert.ok(Math.abs(d.offset[0] - c.offset[0] - 60) < 15 && Math.abs(d.offset[1] - c.offset[1] - 90) < 15, `décalage ${d.offset.map((v) => v.toFixed(0))} après ${c.offset.map((v) => v.toFixed(0))}`);
+  assert.ok(d.err > c.err + 60, 'l\'erreur le voit');
+  assert.ok(d.spread < c.spread + 15, `une fois le décalage ôté, le reste ne change guère : ${d.spread.toFixed(0)} px contre ${c.spread.toFixed(0)}`);
+  console.log(`       annoncé ${res.cvErr.toFixed(0)} px · contrôle ${c.err.toFixed(0)} px (décalage ${c.offset.map((v) => v.toFixed(0)).join(', ')}) · regard décalé de (60, 90) : ${d.err.toFixed(0)} px, décalage vu (${d.offset.map((v) => v.toFixed(0)).join(', ')}), reste ${d.spread.toFixed(0)} px`);
+});
+
+check('contrôle avec moins de trois points exploitables : pas de verdict', () => {
+  const sim = new SimFace({ seed: 42, vw: 700, vh: 780, cmPerPx: 0.0194, camY: -30 });
+  const res = calibrate(runCalibration(sim));
+  const few = [];
+  CONTROL_TARGETS.slice(0, 2).forEach(([fx, fy], g) => { for (let i = 0; i < 20; i++) { const m = extractFeatures(sim.frame(fx * sim.vw, fy * sim.vh), IMG_W, IMG_H); if (m) few.push({ f: m.f, x: fx * sim.vw, y: fy * sim.vh, g }); } });
+  assert.equal(controlError(res.model, few), null);
+  assert.equal(controlError(res.model, []), null);
+});
 
 console.log('\n== Chaîne complète sur visage simulé ==');
 const scenarios = [

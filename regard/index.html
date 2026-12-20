@@ -96,10 +96,10 @@ body.tete-en-bas{--haut:env(safe-area-inset-bottom,0px);--bas:env(safe-area-inse
     <button id="btnFlip" class="lien" aria-pressed="false">Téléphone tenu tête en bas ? Retourner la page</button>
     <p id="pvStatus" role="status">Je cherche ton visage…</p>
     <button id="btnCalib" class="primary" disabled>Calibrer · 50 secondes</button>
-    <button id="btnSeance" class="quiet" disabled>Séance de mesure · 1 minute</button>
+    <button id="btnSeance" class="quiet" disabled>Séance de mesure · 1 min 20</button>
     <label class="opt"><input type="checkbox" id="optYeux"><span>Enregistrer aussi de petites images de mes yeux</span></label>
     <button id="btnCam" class="quiet" hidden>Changer de caméra</button>
-    <p class="fine" style="margin-top:.2rem">Calibrer : 13 points à fixer un à un, puis un point à suivre des yeux. La séance ajoute un exercice de tête et enregistre le tout.</p>
+    <p class="fine" style="margin-top:.2rem">Calibrer : 13 points à fixer un à un, puis un point à suivre des yeux. La séance ajoute un contrôle sur 6 points et un exercice de tête, et enregistre le tout.</p>
   </div>
 </section>
 
@@ -179,7 +179,7 @@ body.tete-en-bas{--haut:env(safe-area-inset-bottom,0px);--bas:env(safe-area-inse
     </div>
     <div id="carte" hidden>
       <div class="titre"><strong>Carte de précision</strong><button id="btnMesures">Mesures…</button><button id="btnFull">Remesurer · 50 s</button></div>
-      <small>Chaque trait va d'une cible à l'endroit où le modèle l'aurait placée.</small>
+      <small>Chaque trait va d'une cible à l'endroit où le modèle l'aurait placée. En pointillé : les points du contrôle.</small>
       <div id="stats"></div>
       <button id="btnForget" hidden>Oublier les autres tenues</button>
     </div>
@@ -211,12 +211,12 @@ body.tete-en-bas{--haut:env(safe-area-inset-bottom,0px);--bas:env(safe-area-inse
     <button id="btnCopy" class="quiet">Copier le résumé</button>
     <p id="mesMsg" class="msg" role="status"></p>
     <textarea id="mesText" readonly hidden aria-label="Résumé des mesures"></textarea>
-    <button id="btnMesSeance" class="quiet">Faire une séance de mesure · 1 minute</button>
+    <button id="btnMesSeance" class="quiet">Faire une séance de mesure · 1 min 20</button>
     <button id="btnMesBack" class="quiet">Voir le résultat</button>
     <p class="fine" id="mesFine"></p>
   </div>
 </section>
 
-<script type="module" src="./app.js?v=15"></script>
+<script type="module" src="./app.js?v=16"></script>
 </body>
 </html>

@@ -8,7 +8,7 @@ import { calibrate, suggestGrid, distanceCm, median, withProducts, PURSUIT_LAG }
 export function samplesOf(d) {
   const li = Object.fromEntries(d.landmarkIndex.map((k, i) => [k, i]));
   const [W, H] = d.meta.frame;
-  const samples = [], pursuit = [], dists = [];
+  const samples = [], pursuit = [], dists = [], control = [], wiggle = [];
   const first = new Map();
   const p = d.pursuit, w = p && p.dur ? 2 * Math.PI / (p.dur / 1000) : 0;
   for (const r of d.frames) {
@@ -19,6 +19,9 @@ export function samplesOf(d) {
       const s = Math.min(Math.max(r[0] - PURSUIT_LAG - p.t0_ms, 0), p.dur) / 1000;
       pursuit.push({ f, x: p.cx + p.ax * Math.sin(3 * w * s), y: p.cy + p.ay * Math.sin(2 * w * s) });
     }
+    // Contrôle (format 4) : les images retenues, comme pour les points. Tête : le regard reste au centre.
+    if (r[1] === 3 && r[5] === 1 && r[6] === 1) control.push({ f, x: r[3], y: r[4], g: r[2] });
+    if (r[1] === 2 && r[6] === 1 && d.wiggle && r[0] > d.wiggle.t0_ms + 300) wiggle.push({ f, x: r[3], y: r[4] });
     if (r[1] !== 0) continue;
     if (!first.has(r[2])) first.set(r[2], r[0]);
     // version 1 : l'image du changement de cible était mal étiquetée ; on écarte le tout début de chaque cible
@@ -28,7 +31,7 @@ export function samplesOf(d) {
     const dd = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
     dists.push(distanceCm((dd(P(469), P(471)) + dd(P(474), P(476))) / 2, W, H));
   }
-  return { samples, pursuit, dists };
+  return { samples, pursuit, dists, control, wiggle };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {

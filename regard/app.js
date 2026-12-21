@@ -5,12 +5,12 @@ import {
   extractFeatures, calibrate, calibrateQuick, predict, FixationFilter, pickZone, BlinkGate,
   CALIB_TARGETS, QUICK_TARGETS, suggestGrid, median, distanceCm, poseOf, poseChange, blendModel,
   PURSUIT_LAG, N_DIRECT, CONTROL_TARGETS, controlError,
-} from './gaze-core.js?v=16';
+} from './gaze-core.js?v=17';
 
 // Numéro de version de la page, affiché dans le coin de chaque écran. À chaque mise en ligne, ce nombre, version.json
 // et les « ?v= » des fichiers avancent ensemble (tests/core.test.mjs le vérifie) : une adresse neuve oblige le navigateur
 // à reprendre les fichiers au lieu de ressortir ceux qu'il avait gardés.
-const VERSION = 16;
+const VERSION = 17;
 
 const qs = new URLSearchParams(location.search);
 const SIM = qs.has('sim');                 // visage simulé, sans caméra (tests)
@@ -130,7 +130,7 @@ function loadTracker() {
   if (trackerReady) return trackerReady;
   trackerReady = (async () => {
     if (SIM) {
-      const { SimFace } = await import('./sim.js?v=16');
+      const { SimFace } = await import('./sim.js?v=17');
       sim = new SimFace({ seed: 42, vw: innerWidth, vh: innerHeight, camY: -30 });
       window.__regard.sim = sim; // les tests déplacent la tête simulée
       S.delegate = 'simulation';
@@ -762,7 +762,7 @@ function buildSummary() {
   else if (c) {
     const alts = Object.entries(c.alt).map(([name, v]) => `${name} ${px(v)}`).join(' · ');
     const pu = c.pursuit;
-    if (pu) out.push(`point mobile : ${pu.n} images · ${pu.used ? 'utilisé pour la forme du modèle' : pu.cvWith === null ? 'trop peu pour servir' : 'écarté'} · cible jamais vue : sans lui ${px(pu.cvWithout)}${pu.cvWith === null ? '' : `, avec lui ${px(pu.cvWith)}`}${pu.offset ? ` · regard vu par le modèle, par rapport au point mobile : dx ${Math.round(pu.offset[0])} dy ${Math.round(pu.offset[1])}` : ''}`);
+    if (pu) out.push(`point mobile : ${pu.n} images · ${pu.used ? 'utilisé' : pu.cvWith === null ? 'trop peu pour servir' : 'écarté'} · cible jamais vue : sans lui ${px(pu.cvWithout)}${pu.cvWith === null ? '' : `, avec lui ${px(pu.cvWith)}`}${pu.offset ? ` · regard vu par le modèle, par rapport au point mobile : dx ${Math.round(pu.offset[0])} dy ${Math.round(pu.offset[1])}` : ''}`);
     out.push(`validation croisée${pu && pu.used ? ' (avec le point mobile)' : ''} : ${alts} → « ${c.setName} », λ ${c.lambda} · largeur ${px(c.cvErrX)} · hauteur ${px(c.cvErrY)} · tremblement ${px(c.jitter)} · distance ≈ ${Math.round(G.dist)} cm`);
     const k = c.control;
     if (k) out.push(`contrôle (${k.n} points jamais vus, après le point mobile) : erreur ${px(k.err)} · décalage dx ${Math.round(k.offset[0])} dy ${Math.round(k.offset[1])} · une fois le décalage ôté ${px(k.spread)} · par point : ${k.per.map((t) => Math.round(t.err)).join(' ')}`);
